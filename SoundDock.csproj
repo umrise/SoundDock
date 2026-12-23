@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -9,7 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SoundDock</AssemblyName>
     <RootNamespace>SoundDock</RootNamespace>
-    <Version>1.2.3</Version>
+    <Version>1.2.4</Version>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <!-- WPF initializes DPI awareness from the manifest before creating its first window. -->
     <NoWarn>$(NoWarn);WFAC010</NoWarn>

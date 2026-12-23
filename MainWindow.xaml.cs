@@ -98,7 +98,7 @@ public partial class MainWindow : Window
         AutoStartCheck.IsChecked = ReadAutoStart();
         UpdateUrlBox.Text = _settings.UpdateManifestUrl ?? "";
         UpdateStatus.Text = string.IsNullOrWhiteSpace(_settings.UpdateManifestUrl)
-            ? "Источник обновлений не настроен" : "Ожидание проверки";
+            ? "Ожидание проверки (по умолчанию: GitHub)" : "Ожидание проверки";
         _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
         _updateTimer.Tick += async (_, _) => await CheckUpdatesAsync();
         Loaded += async (_, _) =>
@@ -782,17 +782,14 @@ public partial class MainWindow : Window
         _availableUpdate = null;
         HeaderUpdateLink.Visibility = Visibility.Collapsed;
         UpdateInstallLink.Visibility = Visibility.Collapsed;
-        if (string.IsNullOrWhiteSpace(_settings.UpdateManifestUrl))
-        {
-            SetUpdateStatus("Источник обновлений не настроен");
-            return;
-        }
+        string manifestUrl = string.IsNullOrWhiteSpace(_settings.UpdateManifestUrl)
+            ? UpdateService.DefaultManifestUrl : _settings.UpdateManifestUrl;
         _updateBusy = true;
         UpdateCheckButton.IsEnabled = false;
         SetUpdateStatus("Проверка обновлений…");
         try
         {
-            _availableUpdate = await UpdateService.CheckAsync(_settings.UpdateManifestUrl, _updateCancellation.Token);
+            _availableUpdate = await UpdateService.CheckAsync(manifestUrl, _updateCancellation.Token);
             if (_disposed) return;
             SetUpdateStatus(_availableUpdate is null ? "Установлена последняя версия"
                 : $"Доступна версия {_availableUpdate.Version}");
