@@ -1,13 +1,13 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
-using System.Runtime.InteropServices.WindowsRuntime;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using Color = System.Windows.Media.Color;
 using Microsoft.Win32;
 using SoundDock.Services;
 using Windows.Storage.Streams;
@@ -23,13 +23,36 @@ public partial class MainWindow : Window
     private readonly HotkeyService _hotkeys;
     private readonly DispatcherTimer _micTimer;
     private readonly DispatcherTimer _mediaTimer;
+    private readonly DispatcherTimer _seekTimer;
+    private readonly SpectrumService _spectrumService;
+    private readonly DispatcherTimer _spectrumTimer;
+    private readonly DispatcherTimer _updateTimer;
+    private readonly CancellationTokenSource _updateCancellation = new();
+    private UpdateInfo? _availableUpdate;
+    private bool _updateBusy;
+    private readonly float[] _bandBuffer = new float[SpectrumService.BandCount];
+    private double _micVisualLevel;
+    private long _diagnosticsCopiedUntil;
 
-    private bool _loading;          // подавляем обратные вызовы при инициализации
+    // Обновление контролов не должно вызывать команду в аудиоустройстве;
+    // глубина защищает также вложенные обновления.
+    private int _updateDepth = 1;
+    private bool Updating => _updateDepth != 0 || _disposed;
+    private bool _allowClose;
+    private bool _disposed;
+    private bool _expanded;
+    private bool _seekDragging;
+    private bool _seekGestureInvalidated;
+    private bool _seekPending;
+    private bool _seeking;
+    private long _seekMediaVersion;
+    private string? _seekSessionId;
+    private int _coverVersion;
+    private int _audioRefreshQueued;
+    private int _devicesRefreshQueued;
+    private int _mediaRefreshQueued;
     private int _micHotkeyId = -1;
     private int _muteHotkeyId = -1;
-    private const double CompactHeight = 196;
-    private const double ExpandedHeight = 420;
-    private const double WidgetWidth = 340;
 
     public event Action? HideToTrayRequested;
 
@@ -37,347 +60,818 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _settings = SettingsService.Load();
-
-        _output = new OutputService(_settings.OutputDeviceId);
-        _mic = new MicService(_settings.MicDeviceId);
+        _output = new OutputService(null);
+        _mic = new MicService(null);
         _media = new MediaService();
         _hotkeys = new HotkeyService();
 
         _micTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         _micTimer.Tick += (_, _) => UpdateMicLevel();
-        _micTimer.Start();
-
-        _mediaTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _mediaTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         _mediaTimer.Tick += (_, _) => UpdateMediaPosition();
+        _seekTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+        _seekTimer.Tick += async (_, _) => await CommitSeekAsync();
+        _spectrumService = new SpectrumService(_output);
+        _spectrumTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+        _spectrumTimer.Tick += (_, _) =>
+        {
+            _spectrumService.GetBands(_bandBuffer);
+            Spectrum.SetRawBass(_spectrumService.RawBass);
+            Spectrum.SetLevels(_bandBuffer);
+            UpdateSpectrumStatus();
+        };
 
-        // --- подписки на события сервисов ---
-        _output.StateChanged += () => Dispatcher.Invoke(UpdateOutputUi);
-        _output.DeviceListChanged += devices => Dispatcher.Invoke(() => FillDevices(devices));
-        _mic.StateChanged += () => Dispatcher.Invoke(UpdateMicUi);
-        _mic.DeviceListChanged += devices => Dispatcher.Invoke(() => FillDevices(devices));
-        _media.StateChanged += () => Dispatcher.Invoke(UpdateMediaUi);
-        _media.ThumbnailChanged += thumb => Dispatcher.Invoke(() => LoadCoverAsync(thumb));
-        _hotkeys.HotkeyPressed += id => Dispatcher.Invoke(() => OnHotkey(id));
+        _output.StateChanged += QueueAudioRefresh;
+        _mic.StateChanged += QueueAudioRefresh;
+        _output.DeviceListChanged += _ => QueueDevicesRefresh();
+        _mic.DeviceListChanged += _ => QueueDevicesRefresh();
+        _media.StateChanged += QueueMediaRefresh;
+        _media.ThumbnailChanged += QueueCover;
+        _hotkeys.HotkeyPressed += OnHotkey;
 
-        _loading = true;
-        FillDevices(_output.DeviceName);
-        FillDevices(_mic.DeviceName);
-        _output.SelectDevice(_settings.OutputDeviceId);
-        _mic.SelectDevice(_settings.MicDeviceId);
+        FillDevices();
         UpdateOutputUi();
         UpdateMicUi();
         UpdateMediaUi();
-        ApplyTopmost(_settings.Topmost);
-        TopmostCheck.IsChecked = _settings.Topmost;
-        AutoStartCheck.IsChecked = _settings.AutoStart;
-        RegisterHotkeys();
+        Topmost = _settings.Topmost;
+        TopmostCheck.IsChecked = Topmost;
+        AutoStartCheck.IsChecked = ReadAutoStart();
+        UpdateUrlBox.Text = _settings.UpdateManifestUrl ?? "";
+        UpdateStatus.Text = string.IsNullOrWhiteSpace(_settings.UpdateManifestUrl)
+            ? "Источник обновлений не настроен" : "Ожидание проверки";
+        _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
+        _updateTimer.Tick += async (_, _) => await CheckUpdatesAsync();
+        Loaded += async (_, _) =>
+        {
+            _updateTimer.Start();
+            await CheckUpdatesAsync();
+        };
+        MicHotkeyBox.Text = _settings.MicHotkey;
+        MuteHotkeyBox.Text = _settings.MuteHotkey;
+        SetExpanded(_settings.IsExpanded, animate: false, save: false);
 
-        // позиция и режим
-        if (_settings.WindowLeft.HasValue && _settings.WindowTop.HasValue)
+        if (_settings.WindowLeft is double left && _settings.WindowTop is double top
+            && double.IsFinite(left) && double.IsFinite(top))
         {
             WindowStartupLocation = WindowStartupLocation.Manual;
-            Left = _settings.WindowLeft.Value;
-            Top = _settings.WindowTop.Value;
+            Left = left;
+            Top = top;
         }
-        SetExpanded(_settings.IsExpanded, animate: false);
-        _loading = false;
+        else WindowStartupLocation = WindowStartupLocation.CenterScreen;
 
+        _updateDepth--;
+        SourceInitialized += (_, _) =>
+        {
+            _hotkeys.Attach(this);
+            RegisterSavedHotkeys();
+        };
+        Loaded += (_, _) => MakePositionVisible();
+        IsVisibleChanged += (_, _) =>
+        {
+            if (_disposed) return;
+            if (IsVisible)
+            {
+                _micTimer.Start();
+                _mediaTimer.Start();
+                UpdateSpectrumActivity();
+                UpdateOutputUi();
+                UpdateMicUi();
+                UpdateMediaUi();
+            }
+            else
+            {
+                _micTimer.Stop();
+                _mediaTimer.Stop();
+                UpdateSpectrumActivity();
+            }
+        };
+        Closing += OnClosing;
         _media.Init();
-        _mediaTimer.Start();
-
-        Closed += OnClosing;
     }
 
-    // ---------- устройства ----------
-    private void FillDevices(string activeName)
+    private void UpdateUi(Action update)
     {
-        _loading = true;
-        try
-        {
-            var outs = _output.GetDevices();
-            OutDevCombo.ItemsSource = outs;
-            OutDevCombo.DisplayMemberPath = nameof(AudioDeviceItem.Name);
-            var defOut = outs.FirstOrDefault(d => d.IsDefault) ?? outs.FirstOrDefault();
-            OutDevCombo.SelectedItem = outs.FirstOrDefault(d => d.Name == activeName) ?? defOut;
+        _updateDepth++;
+        try { update(); }
+        finally { _updateDepth--; }
+    }
 
-            var mics = _mic.GetDevices();
-            MicDevCombo.ItemsSource = mics;
-            MicDevCombo.DisplayMemberPath = nameof(AudioDeviceItem.Name);
-            var defMic = mics.FirstOrDefault(d => d.IsDefault) ?? mics.FirstOrDefault();
-            MicDevCombo.SelectedItem = mics.FirstOrDefault(d => d.Name == activeName) ?? defMic;
-        }
-        finally { _loading = false; }
+    private void QueueAudioRefresh()
+    {
+        if (Interlocked.Exchange(ref _audioRefreshQueued, 1) != 0) return;
+        PostUi(() =>
+        {
+            Interlocked.Exchange(ref _audioRefreshQueued, 0);
+            UpdateOutputUi();
+            UpdateMicUi();
+        });
+    }
+
+    private void QueueDevicesRefresh()
+    {
+        if (Interlocked.Exchange(ref _devicesRefreshQueued, 1) != 0) return;
+        PostUi(() =>
+        {
+            Interlocked.Exchange(ref _devicesRefreshQueued, 0);
+            FillDevices();
+            UpdateOutputUi();
+            UpdateMicUi();
+            UpdateSpectrumActivity();
+        });
+    }
+
+    private void QueueMediaRefresh()
+    {
+        if (Interlocked.Exchange(ref _mediaRefreshQueued, 1) != 0) return;
+        PostUi(() =>
+        {
+            Interlocked.Exchange(ref _mediaRefreshQueued, 0);
+            UpdateMediaUi();
+        });
+    }
+
+    private void PostUi(Action action)
+    {
+        if (_disposed || Dispatcher.HasShutdownStarted) return;
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            if (!_disposed) action();
+        }));
+    }
+
+    private void FillDevices() => UpdateUi(() =>
+    {
+        var outputs = _output.GetDevices();
+        var microphones = _mic.GetDevices();
+        FillAudioCombo(OutDevCombo, outputs, _output.DeviceId);
+        FillAudioCombo(MicDevCombo, microphones, _mic.DeviceId);
+    });
+
+    private static void FillAudioCombo(System.Windows.Controls.ComboBox combo,
+        List<AudioDeviceItem> devices, string currentId)
+    {
+        var items = devices.Select(d => new SelectionItem(d.Id, d.Name)).ToList();
+        SetComboSelection(combo, items, currentId);
+        combo.IsEnabled = items.Count > 0;
+        combo.ToolTip = devices.FirstOrDefault(d => d.Id == currentId)?.Name ?? "Нет активного устройства";
+    }
+
+    private static void SetComboSelection(System.Windows.Controls.ComboBox combo,
+        List<SelectionItem> items, string selectedId)
+    {
+        if (combo.ItemsSource is not List<SelectionItem> previous || !previous.SequenceEqual(items))
+            combo.ItemsSource = items;
+        if ((combo.SelectedItem as SelectionItem)?.Id != selectedId)
+            combo.SelectedItem = ((IEnumerable<SelectionItem>)combo.ItemsSource)
+                .FirstOrDefault(item => item.Id == selectedId);
     }
 
     private void OutDevCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loading || OutDevCombo.SelectedItem is not AudioDeviceItem item) return;
-        _output.SelectDevice(item.Id);
-        _settings.OutputDeviceId = item.Id;
+        if (Updating || OutDevCombo.SelectedItem is not SelectionItem item) return;
+        _output.TrySetDefaultDevice(item.Id, out string error);
+        DeviceStatus.Text = error;
         SettingsService.Save(_settings);
+        QueueDevicesRefresh();
     }
 
     private void MicDevCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loading || MicDevCombo.SelectedItem is not AudioDeviceItem item) return;
-        _mic.SelectDevice(item.Id);
-        _settings.MicDeviceId = item.Id;
+        if (Updating || MicDevCombo.SelectedItem is not SelectionItem item) return;
+        _mic.TrySetDefaultDevice(item.Id, out string error);
+        DeviceStatus.Text = error;
         SettingsService.Save(_settings);
+        QueueDevicesRefresh();
     }
 
-    // ---------- вывод ----------
-    private void UpdateOutputUi()
+    private void UpdateOutputUi() => UpdateUi(() =>
     {
-        _loading = true;
-        try
-        {
-            VolumeSlider.Value = _output.Volume * 100;
-            VolText.Text = $"{(int)Math.Round(_output.Volume * 100)}%";
-            var muted = _output.IsMuted;
-            MuteBtn.Content = muted ? "\uE74F" : "\uE767"; // звук выкл / звук
-            MuteBtn.ToolTip = muted ? "Включить звук" : "Выключить звук";
-            MuteBtn.Foreground = muted
-                ? new SolidColorBrush(Color.FromRgb(0xF0, 0x6C, 0x7E))
-                : new SolidColorBrush(Color.FromRgb(0x9A, 0x9A, 0xAC));
-        }
-        finally { _loading = false; }
-    }
+        bool available = _output.IsAvailable;
+        MuteBtn.IsEnabled = VolumeSlider.IsEnabled = available;
+        double percentage = Math.Clamp(_output.Volume * 100, 0, 100);
+        if (!VolumeSlider.IsMouseCaptureWithin) VolumeSlider.Value = percentage;
+        VolText.Text = available ? $"{VolumeSlider.Value:0}%" : "—";
+        bool muted = _output.IsMuted;
+        MuteBtn.Content = muted ? "\uE74F" : "\uE767";
+        MuteBtn.ToolTip = available
+            ? (muted ? "Включить звук" : "Выключить звук") + $" · {_output.DeviceName}"
+            : "Нет устройства вывода";
+        MuteBtn.Foreground = BrushResource(muted ? "Danger" : "Text");
+        OutputDeviceText.Text = available ? "Выход" : "Нет выхода";
+    });
 
-    private void MuteBtn_Click(object sender, RoutedEventArgs e) => _output.ToggleMute();
+    private void MuteBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!Updating && _output.IsAvailable) _output.ToggleMute();
+    }
 
     private void VolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        // срабатывает ещё во время загрузки XAML — поля могут быть ещё не созданы
-        if (VolText is null || _output is null) return;
-        VolText.Text = $"{(int)Math.Round(VolumeSlider.Value)}%";
-        if (_loading) return;
-        _output.SetVolume((float)(VolumeSlider.Value / 100.0));
+        if (Updating || VolText == null || !_output.IsAvailable) return;
+        VolText.Text = $"{e.NewValue:0}%";
+        _output.SetVolume((float)(e.NewValue / 100));
     }
 
-    private void VolumeSlider_Dragged(object sender, RoutedEventArgs e)
+    private void UpdateMicUi() => UpdateUi(() =>
     {
-        _settings.OutputDeviceId = _output.DeviceId;
-        SettingsService.Save(_settings);
-    }
+        bool available = _mic.IsAvailable;
+        bool muted = _mic.IsMuted;
+        MicBtn.IsEnabled = SensSlider.IsEnabled = available;
+        MicBtn.IsChecked = available && muted;
+        MicBtn.Content = muted ? "\uE74F" : "\uE720";
+        MicBtn.ToolTip = available
+            ? (muted ? "Включить микрофон" : "Выключить микрофон") + $" · {_mic.DeviceName}"
+            : "Микрофон не найден";
+        MicLiveDot.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
+        MicLiveDot.Background = BrushResource(muted ? "TextDim" : "MicLive");
+        MicDeviceText.Text = available ? "Микрофон" : "Нет микрофона";
+        if (!SensSlider.IsMouseCaptureWithin)
+            SensSlider.Value = Math.Clamp(_mic.Sensitivity * 100, 0, 100);
+        SensText.Text = available ? $"{SensSlider.Value:0}%" : "—";
+    });
 
-    // ---------- микрофон ----------
-    private void UpdateMicUi()
+    private void MicBtn_Click(object sender, RoutedEventArgs e)
     {
-        _loading = true;
-        try
-        {
-            var muted = _mic.IsMuted;
-            MicBtn.IsChecked = muted; // checked = микрофон выключен
-            MicBtn.Content = muted ? "\uE74F" : "\uE720"; // микрофон выкл / вкл
-            MicLiveDot.Visibility = Visibility.Visible;
-            MicLiveDot.Background = muted
-                ? new SolidColorBrush(Color.FromRgb(0x55, 0x55, 0x66))
-                : new SolidColorBrush(Color.FromRgb(0x4C, 0xD9, 0x8B));
-            SensSlider.Value = _mic.Sensitivity * 100;
-            SensText.Text = $"{(int)Math.Round(_mic.Sensitivity * 100)}%";
-        }
-        finally { _loading = false; }
+        if (!Updating && _mic.IsAvailable) _mic.ToggleMute();
     }
-
-    private void MicBtn_Checked(object sender, RoutedEventArgs e) { if (!_loading && _mic is not null && !_mic.IsMuted) _mic.ToggleMute(); }
-    private void MicBtn_Unchecked(object sender, RoutedEventArgs e) { if (!_loading && _mic is not null && _mic.IsMuted) _mic.ToggleMute(); }
 
     private void SensSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        // срабатывает ещё во время загрузки XAML — поля могут быть ещё не созданы
-        if (SensText is null || _mic is null) return;
-        SensText.Text = $"{(int)Math.Round(SensSlider.Value)}%";
-        if (_loading) return;
-        _mic.SetSensitivity((float)(SensSlider.Value / 100.0));
+        if (Updating || SensText == null || !_mic.IsAvailable) return;
+        SensText.Text = $"{e.NewValue:0}%";
+        _mic.SetSensitivity((float)(e.NewValue / 100));
     }
-
-    private void SensSlider_Dragged(object sender, RoutedEventArgs e) { }
 
     private void UpdateMicLevel()
     {
-        if (!IsLoaded) return;
-        float lvl = _mic.IsMuted ? 0 : _mic.Level;
-        double max = MicLevelBar.Parent is FrameworkElement fe ? fe.ActualWidth : 100;
-        MicLevelBar.Width = Math.Max(0, Math.Min(max, lvl * max));
-        MicLiveDot.Opacity = _mic.IsMuted ? 0.4 : 0.5 + 0.5 * lvl;
+        if (!IsVisible || _disposed) return;
+        bool live = _mic.IsAvailable && !_mic.IsMuted;
+        double peak = live ? Math.Clamp(_mic.Level, 0, 1) : 0;
+        // A logarithmic scale exposes quiet speech while retaining headroom for peaks.
+        double target = peak > 0.001 ? Math.Clamp((20 * Math.Log10(peak) + 60) / 60, 0, 1) : 0;
+        _micVisualLevel = live
+            ? _micVisualLevel + (target - _micVisualLevel) * (target > _micVisualLevel ? 0.8 : 0.4)
+            : 0;
+        if (_micVisualLevel < 0.005) _micVisualLevel = 0;
+        double width = (MicLevelBar.Parent as FrameworkElement)?.ActualWidth ?? 0;
+        MicLevelBar.Width = width * _micVisualLevel;
+        MicLiveDot.Opacity = live ? 0.6 + 0.4 * _micVisualLevel : 0.5;
     }
 
-    // ---------- медиа ----------
+    private void UpdateSpectrumActivity()
+    {
+        if (_disposed) return;
+        if (IsVisible && _expanded)
+        {
+            _spectrumService.Rebind();
+            if (!_spectrumTimer.IsEnabled) _spectrumTimer.Start();
+        }
+        else
+        {
+            _spectrumTimer.Stop();
+            _spectrumService.Stop();
+            Array.Clear(_bandBuffer);
+            Spectrum.Reset();
+            SpectrumStatusRow.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void UpdateSpectrumStatus()
+    {
+        string status = _spectrumService.StatusText;
+        bool copied = Environment.TickCount64 < _diagnosticsCopiedUntil;
+        if (copied && string.IsNullOrEmpty(status)) status = "Сведения скопированы";
+        if (SpectrumStatusText.Text != status)
+        {
+            SpectrumStatusText.Text = status;
+            SpectrumStatusText.ToolTip = status;
+        }
+        var visibility = string.IsNullOrEmpty(status) ? Visibility.Collapsed : Visibility.Visible;
+        if (SpectrumStatusRow.Visibility != visibility)
+        {
+            SpectrumStatusRow.Visibility = visibility;
+            if (visibility == Visibility.Visible)
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(MakePositionVisible));
+        }
+        string label = copied ? "Скопировано" : "Диагностика";
+        if (SpectrumDiagnosticsLabel.Text != label) SpectrumDiagnosticsLabel.Text = label;
+    }
+
+    private void CopySpectrumDiagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            System.Windows.Clipboard.SetText(_spectrumService.GetDiagnostics());
+            _diagnosticsCopiedUntil = Environment.TickCount64 + 2200;
+            SpectrumDiagnosticsLabel.Text = "Скопировано";
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(this, $"Не удалось скопировать диагностику: {ex.Message}",
+                "SoundDock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private System.Windows.Media.Brush BrushResource(string name) =>
+        (System.Windows.Media.Brush)FindResource(name);
+
     private void UpdateMediaUi()
     {
-        bool has = _media.HasSession;
-        MediaPanel.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
-        if (!has) return;
+        if ((_seekPending || _seekDragging || _seeking) && !SeekTargetStillCurrent()) CancelPendingSeek();
+        bool available = _media.HasSession;
+        TitleText.Text = available ? (_media.Title is { Length: > 0 } title ? title : "Без названия")
+                                   : "Нет активного плеера";
+        ArtistText.Text = available ? _media.Artist ?? "" : "Запустите музыку или видео";
+        TitleText.ToolTip = TitleText.Text;
+        ArtistText.ToolTip = ArtistText.Text;
+        PlayPauseBtn.Content = _media.IsPlaying ? "\uE769" : "\uE768";
+        PlayPauseBtn.IsEnabled = available && _media.CanPlayPause;
+        PrevBtn.IsEnabled = available && _media.CanPrev;
+        NextBtn.IsEnabled = available && _media.CanNext;
+        if (!available) ResetCover();
+        TimelineRow.Visibility = available && _media.HasTimeline ? Visibility.Visible : Visibility.Collapsed;
+        SeekSlider.IsEnabled = _media.CanSeek;
 
-        TitleText.Text = string.IsNullOrWhiteSpace(_media.Title) ? "Без названия" : _media.Title;
-        ArtistText.Text = _media.Artist ?? "";
-        PlayPauseBtn.Content = _media.IsPlaying ? "\uE769" : "\uE768"; // пауза / воспроизведение
-        PlayPauseBtn.IsEnabled = _media.CanPlayPause;
-        PrevBtn.IsEnabled = _media.CanPrev;
-        NextBtn.IsEnabled = _media.CanNext;
-        TimelineRow.Visibility = _media.HasTimeline ? Visibility.Visible : Visibility.Collapsed;
+        UpdateUi(() =>
+        {
+            var items = new List<SelectionItem> { new("", "Автоматически") };
+            items.AddRange(_media.Sessions.Select(s => new SelectionItem(s.Id, s.Name)));
+            string? preference = _media.SelectedSessionId;
+            SetComboSelection(MediaSessionCombo, items, preference ?? "");
+        });
         UpdateMediaPosition();
+    }
+
+    private void MediaSessionCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (Updating || MediaSessionCombo.SelectedItem is not SelectionItem item) return;
+        CancelPendingSeek();
+        _media.SelectSession(NullIfEmpty(item.Id));
     }
 
     private void UpdateMediaPosition()
     {
-        if (!_media.HasSession || !_media.HasTimeline) return;
-        if (_media.Position is not { } pos || _media.EndTime is not { } end) return;
-        PosText.Text = FormatTime(pos);
-        DurText.Text = FormatTime(end);
-        _loading = true;
-        try
+        if (!IsVisible || !_media.HasSession || !_media.HasTimeline) return;
+        if (_media.Position is not { } position || _media.EndTime is not { } end) return;
+        TimeSpan start = _media.StartTime ?? TimeSpan.Zero;
+        TimeSpan min = _media.CanSeek ? _media.MinSeekTime ?? start : start;
+        TimeSpan max = _media.CanSeek ? _media.MaxSeekTime ?? end : end;
+        if (max <= min || end < start)
         {
-            SeekSlider.Maximum = end.TotalSeconds;
-            SeekSlider.Value = Math.Min(pos.TotalSeconds, end.TotalSeconds);
+            TimelineRow.Visibility = Visibility.Collapsed;
+            return;
         }
-        finally { _loading = false; }
+        TimelineRow.Visibility = Visibility.Visible;
+        if ((_seekPending || _seekDragging || _seeking) && !SeekTargetStillCurrent())
+            CancelPendingSeek();
+
+        UpdateUi(() =>
+        {
+            DurText.Text = FormatTime(end - start);
+            if (_seekPending || _seekDragging || _seeking)
+            {
+                PosText.Text = FormatTime(TimeSpan.FromSeconds(SeekSlider.Value) - start);
+                return;
+            }
+
+            // Изменяем границы в безопасном порядке; Slider может склампить Value.
+            SeekSlider.Minimum = Math.Min(SeekSlider.Minimum, min.TotalSeconds);
+            SeekSlider.Maximum = max.TotalSeconds;
+            SeekSlider.Minimum = min.TotalSeconds;
+            SeekSlider.Value = Math.Clamp(position.TotalSeconds, min.TotalSeconds, max.TotalSeconds);
+            PosText.Text = FormatTime(position - start);
+        });
     }
 
-    private static string FormatTime(TimeSpan t) => $"{(int)t.TotalHours}:{t.Minutes:D2}:{t.Seconds:D2}";
-
-    private async void PlayPauseBtn_Click(object sender, RoutedEventArgs e) => await _media.PlayPauseToggle();
-    private async void PrevBtn_Click(object sender, RoutedEventArgs e) => await _media.Prev();
-    private async void NextBtn_Click(object sender, RoutedEventArgs e) => await _media.Next();
-
-    private void SeekSlider_Down(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private static string FormatTime(TimeSpan time)
     {
-        // фиксируем намерение пользователя тянуть слайдер
-        e.Handled = false;
+        if (time < TimeSpan.Zero) time = TimeSpan.Zero;
+        return time.TotalHours >= 1 ? $"{(int)time.TotalHours}:{time.Minutes:D2}:{time.Seconds:D2}"
+                                    : $"{time.Minutes}:{time.Seconds:D2}";
+    }
+
+    private async void PlayPauseBtn_Click(object sender, RoutedEventArgs e) => await RunMediaCommand(_media.PlayPauseToggle);
+    private async void PrevBtn_Click(object sender, RoutedEventArgs e) => await RunMediaCommand(_media.Prev);
+    private async void NextBtn_Click(object sender, RoutedEventArgs e) => await RunMediaCommand(_media.Next);
+
+    private async Task RunMediaCommand(Func<Task> command)
+    {
+        if (_disposed) return;
+        try { await command(); }
+        catch (Exception ex) { Trace.TraceWarning("SoundDock media command: {0}", ex.Message); }
+    }
+
+    private void SeekSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (Updating || !_media.CanSeek || _seekGestureInvalidated) return;
+        if (_seekDragging && !SeekTargetStillCurrent())
+        {
+            CancelPendingSeek();
+            return;
+        }
+        if (!_seekPending && !_seeking)
+        {
+            _seekSessionId = _media.CurrentSessionId;
+            _seekMediaVersion = _media.MediaVersion;
+        }
+        _seekPending = true;
+        PosText.Text = FormatTime(TimeSpan.FromSeconds(e.NewValue) - (_media.StartTime ?? TimeSpan.Zero));
+        _seekTimer.Stop();
+        if (!_seekDragging && !_seeking) _seekTimer.Start();
+    }
+
+    private void SeekSlider_DragStarted(object sender, RoutedEventArgs e)
+    {
+        if (Updating || !_media.CanSeek) return;
+        _seekGestureInvalidated = false;
+        _seekDragging = true;
+        _seekTimer.Stop();
+        _seekSessionId = _media.CurrentSessionId;
+        _seekMediaVersion = _media.MediaVersion;
     }
 
     private void SeekSlider_Dragged(object sender, RoutedEventArgs e)
     {
-        if (_loading) return;
-        _ = _media.Seek(SeekSlider.Value);
-    }
-
-    private async void LoadCoverAsync(IRandomAccessStreamReference? thumb)
-    {
-        if (thumb == null)
+        _seekDragging = false;
+        if (_seekGestureInvalidated)
         {
-            CoverImage.Source = null;
-            NoCoverIcon.Visibility = Visibility.Visible;
+            _seekGestureInvalidated = false;
+            _seekPending = false;
+            UpdateMediaPosition();
             return;
         }
+        if (_seekPending && !_seeking) _seekTimer.Start();
+    }
+
+    private bool SeekTargetStillCurrent() =>
+        _seekSessionId == _media.CurrentSessionId && _seekMediaVersion == _media.MediaVersion;
+
+    private void CancelPendingSeek()
+    {
+        _seekTimer.Stop();
+        _seekPending = false;
+        if (_seekDragging) _seekGestureInvalidated = true;
+    }
+
+    private async Task CommitSeekAsync()
+    {
+        _seekTimer.Stop();
+        if (_seeking || !_seekPending || _seekDragging) return;
+        if (!_media.CanSeek || !SeekTargetStillCurrent())
+        {
+            CancelPendingSeek();
+            return;
+        }
+        _seekPending = false;
+        _seeking = true;
+        try { await _media.Seek(SeekSlider.Value); }
+        catch (Exception ex) { Trace.TraceWarning("SoundDock seek: {0}", ex.Message); }
+        finally
+        {
+            _seeking = false;
+            if (!_disposed)
+            {
+                if (_seekPending && !_seekDragging) _seekTimer.Start();
+                else UpdateMediaPosition();
+            }
+        }
+    }
+
+    private void QueueCover(IRandomAccessStreamReference? thumb)
+    {
+        int version = Interlocked.Increment(ref _coverVersion);
+        PostUi(() => _ = LoadCoverAsync(thumb, version));
+    }
+
+    private async Task LoadCoverAsync(IRandomAccessStreamReference? thumb, int version)
+    {
+        if (_disposed || version != _coverVersion) return;
+        if (thumb == null) { ResetCover(); return; }
         try
         {
             using var stream = await thumb.OpenReadAsync();
-            var bytes = new byte[stream.Size];
-            await stream.ReadAsync(bytes.AsBuffer(), (uint)stream.Size, Windows.Storage.Streams.InputStreamOptions.None);
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.StreamSource = new MemoryStream(bytes);
-            bmp.DecodePixelWidth = 96;
-            bmp.EndInit();
-            bmp.Freeze();
-            CoverImage.Source = bmp;
-            CoverImage.Visibility = Visibility.Visible; // в XAML стоит Collapsed — без этого обложка не показывается
+            if (stream.Size == 0 || stream.Size > 16 * 1024 * 1024)
+                throw new InvalidDataException("Недопустимый размер обложки.");
+            using var input = stream.AsStreamForRead();
+            using var memory = new MemoryStream();
+            await input.CopyToAsync(memory);
+            memory.Position = 0;
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.StreamSource = memory;
+            bitmap.DecodePixelWidth = 128;
+            bitmap.EndInit();
+            bitmap.Freeze();
+
+            if (_disposed || version != _coverVersion) return;
+            CoverImage.Source = bitmap;
+            CoverImage.Visibility = Visibility.Visible;
             NoCoverIcon.Visibility = Visibility.Collapsed;
-            var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200));
-            CoverImage.BeginAnimation(OpacityProperty, fade);
+            if (SystemParameters.ClientAreaAnimation)
+            {
+                var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180))
+                { FillBehavior = FillBehavior.Stop };
+                CoverImage.BeginAnimation(OpacityProperty, fade);
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            CoverImage.Source = null;
-            NoCoverIcon.Visibility = Visibility.Visible;
+            Trace.TraceWarning("SoundDock cover: {0}", ex.Message);
+            if (!_disposed && version == _coverVersion) ResetCover();
         }
     }
 
-    // ---------- шапка / режимы ----------
+    private void ResetCover()
+    {
+        CoverImage.BeginAnimation(OpacityProperty, null);
+        CoverImage.Source = null;
+        CoverImage.Visibility = Visibility.Collapsed;
+        NoCoverIcon.Visibility = Visibility.Visible;
+    }
+
     private void HeaderBar_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
-        if (e.ButtonState == System.Windows.Input.MouseButtonState.Pressed)
-            DragMove();
-    }
-
-    private void ExpandBtn_Click(object sender, RoutedEventArgs e) => SetExpanded(!IsExpandedMode, animate: true);
-
-    private bool IsExpandedMode => Height > CompactHeight + 1;
-
-    private void SetExpanded(bool expanded, bool animate)
-    {
-        double target = expanded ? ExpandedHeight : CompactHeight;
-        ExpandedPanel.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
-        ExpandBtn.Content = expanded ? "\uE70E" : "\uE740"; // сворачивать / разворачивать
-        ExpandBtn.ToolTip = expanded ? "Компактный режим" : "Расширенный режим";
-        if (animate)
+        if (e.ButtonState != MouseButtonState.Pressed) return;
+        if (e.OriginalSource is DependencyObject source)
         {
-            var anim = new DoubleAnimation(Height, target, TimeSpan.FromMilliseconds(180))
-            { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
-            BeginAnimation(HeightProperty, anim);
+            while (source != HeaderBar)
+            {
+                if (source is System.Windows.Controls.Primitives.ButtonBase) return;
+                source = System.Windows.Media.VisualTreeHelper.GetParent(source);
+                if (source == null) break;
+            }
         }
-        else Height = target;
-        _settings.IsExpanded = expanded;
+        try { DragMove(); }
+        catch (InvalidOperationException) { return; }
+        SavePosition();
         SettingsService.Save(_settings);
     }
 
-    private void TrayBtn_Click(object sender, RoutedEventArgs e) => HideToTrayRequested?.Invoke();
+    private void ExpandBtn_Click(object sender, RoutedEventArgs e) => SetExpanded(!_expanded, animate: true, save: true);
 
-    private void TopmostCheck_Checked(object sender, RoutedEventArgs e) => ApplyTopmostSetting(true);
-    private void TopmostCheck_Unchecked(object sender, RoutedEventArgs e) => ApplyTopmostSetting(false);
-
-    private void ApplyTopmostSetting(bool top)
+    private void SetExpanded(bool expanded, bool animate, bool save)
     {
-        if (_loading) return;
-        ApplyTopmost(top);
-        _settings.Topmost = top;
+        _expanded = expanded;
+        ExpandedPanel.BeginAnimation(OpacityProperty, null);
+        ExpandedPanel.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        ExpandBtn.Content = expanded ? "\uE70E" : "\uE70D";
+        ExpandBtn.ToolTip = expanded ? "Компактный режим" : "Расширенный режим";
+        UpdateSpectrumActivity();
+        if (expanded && animate && SystemParameters.ClientAreaAnimation)
+            ExpandedPanel.BeginAnimation(OpacityProperty,
+                new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180)) { FillBehavior = FillBehavior.Stop });
+        if (save)
+        {
+            _settings.IsExpanded = expanded;
+            SettingsService.Save(_settings);
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(MakePositionVisible));
+        }
+    }
+
+    private void MakePositionVisible()
+    {
+        if (!IsVisible || _disposed || !double.IsFinite(Left) || !double.IsFinite(Top)) return;
+        double minLeft = SystemParameters.VirtualScreenLeft;
+        double minTop = SystemParameters.VirtualScreenTop;
+        double maxLeft = minLeft + SystemParameters.VirtualScreenWidth - ActualWidth;
+        double maxTop = minTop + SystemParameters.VirtualScreenHeight - ActualHeight;
+        Left = Math.Clamp(Left, minLeft, Math.Max(minLeft, maxLeft));
+        Top = Math.Clamp(Top, minTop, Math.Max(minTop, maxTop));
+    }
+
+    private void TrayBtn_Click(object sender, RoutedEventArgs e)
+    {
+        SavePosition();
+        SettingsService.Save(_settings);
+        HideToTrayRequested?.Invoke();
+    }
+
+    private void TopmostCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (Updating) return;
+        Topmost = _settings.Topmost = TopmostCheck.IsChecked == true;
         SettingsService.Save(_settings);
     }
 
-    private void ApplyTopmost(bool top) => Topmost = top;
+    private const string RunPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
-    private void AutoStartCheck_Checked(object sender, RoutedEventArgs e) => ApplyAutoStart(true);
-    private void AutoStartCheck_Unchecked(object sender, RoutedEventArgs e) => ApplyAutoStart(false);
-
-    private void ApplyAutoStart(bool on)
+    private bool ReadAutoStart()
     {
-        if (_loading) return;
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(
-                @"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
-            key?.SetValue("SoundDock", on ? $"\"{Environment.ProcessPath}\"" : null);
+            using var key = Registry.CurrentUser.OpenSubKey(RunPath);
+            return key?.GetValue("SoundDock") is string value && !string.IsNullOrWhiteSpace(value);
         }
-        catch { /* реестр может быть недоступен */ }
-        _settings.AutoStart = on;
-        SettingsService.Save(_settings);
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("SoundDock autostart read: {0}", ex.Message);
+            return _settings.AutoStart;
+        }
     }
 
-    // ---------- хоткеи ----------
-    private void RegisterHotkeys()
+    private void AutoStartCheck_Changed(object sender, RoutedEventArgs e)
     {
-        _hotkeys.Attach(this);
-        if (_hotkeys.Register(_settings.MicHotkey, out int micId)) _micHotkeyId = micId;
-        if (_hotkeys.Register(_settings.MuteHotkey, out int muteId)) _muteHotkeyId = muteId;
+        if (Updating) return;
+        bool enable = AutoStartCheck.IsChecked == true;
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(RunPath);
+            if (enable)
+            {
+                string path = Environment.ProcessPath ?? throw new InvalidOperationException("Не найден путь программы.");
+                key.SetValue("SoundDock", $"\"{path}\"", RegistryValueKind.String);
+            }
+            else key.DeleteValue("SoundDock", throwOnMissingValue: false);
+            _settings.AutoStart = enable;
+            SettingsService.Save(_settings);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("SoundDock autostart: {0}", ex.Message);
+            UpdateUi(() => AutoStartCheck.IsChecked = ReadAutoStart());
+            System.Windows.MessageBox.Show("Не удалось изменить автозапуск.", "SoundDock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void RegisterSavedHotkeys()
+    {
+        bool mic = _hotkeys.Register(_settings.MicHotkey, out _micHotkeyId);
+        bool mute = _hotkeys.Register(_settings.MuteHotkey, out _muteHotkeyId);
+        HotkeyStatus.Text = mic && mute ? "" : "Одна из клавиш недоступна.";
+    }
+
+    private void ApplyHotkeys_Click(object sender, RoutedEventArgs e)
+    {
+        string mic = MicHotkeyBox.Text.Trim();
+        string mute = MuteHotkeyBox.Text.Trim();
+        if (!HotkeyParser.TryParse(mic, out uint micMods, out uint micKey)
+            || !HotkeyParser.TryParse(mute, out uint muteMods, out uint muteKey)
+            || (micMods == muteMods && micKey == muteKey))
+        {
+            HotkeyStatus.Text = "Укажите две разные комбинации (например Ctrl+Alt+F11).";
+            return;
+        }
+
+        _hotkeys.Unregister(_micHotkeyId);
+        _hotkeys.Unregister(_muteHotkeyId);
+        bool micOk = _hotkeys.Register(mic, out _micHotkeyId);
+        bool muteOk = _hotkeys.Register(mute, out _muteHotkeyId);
+        if (!micOk || !muteOk)
+        {
+            _hotkeys.Unregister(_micHotkeyId);
+            _hotkeys.Unregister(_muteHotkeyId);
+            RegisterSavedHotkeys();
+            HotkeyStatus.Text = "Комбинация занята. Проверьте прежние клавиши.";
+            return;
+        }
+
+        _settings.MicHotkey = mic;
+        _settings.MuteHotkey = mute;
+        SettingsService.Save(_settings);
+        HotkeyStatus.Text = "Горячие клавиши сохранены.";
     }
 
     private void OnHotkey(uint id)
     {
-        if ((int)id == _micHotkeyId) _mic.ToggleMute();
-        else if ((int)id == _muteHotkeyId) _output.ToggleMute();
+        if (_disposed) return;
+        if ((int)id == _micHotkeyId && _mic.IsAvailable) _mic.ToggleMute();
+        else if ((int)id == _muteHotkeyId && _output.IsAvailable) _output.ToggleMute();
     }
 
-    // ---------- закрытие ----------
     private void SavePosition()
     {
-        _settings.WindowLeft = Left;
-        _settings.WindowTop = Top;
+        if (double.IsFinite(Left) && double.IsFinite(Top))
+        {
+            _settings.WindowLeft = Left;
+            _settings.WindowTop = Top;
+        }
     }
 
-    private void OnClosing(object? sender, EventArgs e)
+    private void ShowUpdates_Click(object sender, RoutedEventArgs e)
     {
-        SavePosition();
-        _settings.AutoStart = AutoStartCheck.IsChecked == true;
-        _settings.Topmost = TopmostCheck.IsChecked == true;
-        SettingsService.Save(_settings);
+        if (!_expanded) SetExpanded(true, animate: true, save: true);
+        UpdateInstallLink.BringIntoView();
+    }
 
+    private async void UpdateCheck_Click(object sender, RoutedEventArgs e)
+    {
+        if (_updateBusy) return;
+        string url = UpdateUrlBox.Text.Trim();
+        if (url.Length > 0 && (!Uri.TryCreate(url, UriKind.Absolute, out var address)
+            || address.Scheme != Uri.UriSchemeHttps))
+        {
+            SetUpdateStatus("Требуется HTTPS-адрес");
+            return;
+        }
+        _settings.UpdateManifestUrl = NullIfEmpty(url);
+        SettingsService.Save(_settings);
+        await CheckUpdatesAsync();
+    }
+
+    private void SetUpdateStatus(string text)
+    {
+        UpdateStatus.Text = text;
+        UpdateStatus.ToolTip = text;
+    }
+
+    private async Task CheckUpdatesAsync()
+    {
+        if (_updateBusy || _disposed) return;
+        _availableUpdate = null;
+        HeaderUpdateLink.Visibility = Visibility.Collapsed;
+        UpdateInstallLink.Visibility = Visibility.Collapsed;
+        if (string.IsNullOrWhiteSpace(_settings.UpdateManifestUrl))
+        {
+            SetUpdateStatus("Источник обновлений не настроен");
+            return;
+        }
+        _updateBusy = true;
+        UpdateCheckButton.IsEnabled = false;
+        SetUpdateStatus("Проверка обновлений…");
+        try
+        {
+            _availableUpdate = await UpdateService.CheckAsync(_settings.UpdateManifestUrl, _updateCancellation.Token);
+            if (_disposed) return;
+            SetUpdateStatus(_availableUpdate is null ? "Установлена последняя версия"
+                : $"Доступна версия {_availableUpdate.Version}");
+            UpdateInstallLink.Visibility = _availableUpdate is null ? Visibility.Collapsed : Visibility.Visible;
+            HeaderUpdateLink.Visibility = UpdateInstallLink.Visibility;
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) SetUpdateStatus($"Проверка не удалась: {ex.Message}");
+        }
+        finally
+        {
+            _updateBusy = false;
+            if (!_disposed) UpdateCheckButton.IsEnabled = true;
+        }
+    }
+
+    private async void UpdateInstall_Click(object sender, RoutedEventArgs e)
+    {
+        if (_updateBusy || _availableUpdate is null || _disposed) return;
+        _updateBusy = true;
+        UpdateCheckButton.IsEnabled = false;
+        UpdateInstallLink.Visibility = Visibility.Collapsed;
+        SetUpdateStatus("Скачивание и проверка обновления…");
+        try
+        {
+            await UpdateService.InstallAsync(_availableUpdate, _updateCancellation.Token);
+            if (_disposed) return;
+            PrepareForExit();
+            System.Windows.Application.Current.Shutdown();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+            {
+                SetUpdateStatus($"Обновление не установлено: {ex.Message}");
+                UpdateInstallLink.Visibility = Visibility.Visible;
+            }
+        }
+        finally
+        {
+            _updateBusy = false;
+            if (!_disposed) UpdateCheckButton.IsEnabled = true;
+        }
+    }
+
+    public void PrepareForExit() => _allowClose = true;
+
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (!_allowClose)
+        {
+            e.Cancel = true;
+            SavePosition();
+            SettingsService.Save(_settings);
+            HideToTrayRequested?.Invoke();
+            return;
+        }
+        if (_disposed) return;
+        SavePosition();
+        SettingsService.Save(_settings);
+        _disposed = true;
+        Interlocked.Increment(ref _coverVersion);
         _micTimer.Stop();
         _mediaTimer.Stop();
+        _seekTimer.Stop();
+        _spectrumTimer.Stop();
+        _updateTimer.Stop();
+        _updateCancellation.Cancel();
+        _hotkeys.Dispose();
         _media.Dispose();
+        _spectrumService.Dispose();
         _output.Dispose();
         _mic.Dispose();
-        _hotkeys.Dispose();
+    }
+
+    private static string? NullIfEmpty(string value) => string.IsNullOrEmpty(value) ? null : value;
+    public sealed record SelectionItem(string Id, string Name)
+    {
+        public override string ToString() => Name;
     }
 }

@@ -1,6 +1,6 @@
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
-using SoundDock.Services;
 using WinForms = System.Windows.Forms;
 
 namespace SoundDock;
@@ -8,67 +8,99 @@ namespace SoundDock;
 public partial class App : System.Windows.Application
 {
     private Mutex? _mutex;
+    private bool _ownsMutex;
     private WinForms.NotifyIcon? _tray;
+    private System.Drawing.Icon? _trayIcon;
     private MainWindow? _main;
 
     protected override void OnStartup(StartupEventArgs e)
     {
-        _mutex = new Mutex(true, "SoundDock_SingleInstance", out bool isNew);
-        if (!isNew)
+        if (Services.UpdateService.TryApplyUpdate(e.Args))
+        {
+            Shutdown();
+            return;
+        }
+
+        using (var updateGuard = new Mutex(false, Services.UpdateService.UpdateMutexName))
+        {
+            bool acquired = false;
+            try
+            {
+                if (!Services.UpdateService.IsUpdateRestart(e.Args))
+                {
+                    try { acquired = updateGuard.WaitOne(0); }
+                    catch (AbandonedMutexException) { acquired = true; }
+                    if (!acquired)
+                    {
+                        Shutdown();
+                        return;
+                    }
+                }
+                _mutex = new Mutex(true, "SoundDock_SingleInstance", out _ownsMutex);
+            }
+            finally
+            {
+                if (acquired) updateGuard.ReleaseMutex();
+            }
+        }
+        if (!_ownsMutex)
         {
             Shutdown();
             return;
         }
 
         base.OnStartup(e);
-
+        Services.UpdateService.CleanupCompleted();
         _main = new MainWindow();
-        _main.Show();
-        _main.HideToTrayRequested += OnHideToTray;
+        MainWindow = _main;
+        _main.HideToTrayRequested += HideToTray;
 
+        _trayIcon = MakeTrayIcon();
         _tray = new WinForms.NotifyIcon
         {
-            Icon = MakeTrayIcon(),
+            Icon = _trayIcon,
             Visible = true,
             Text = "SoundDock — центр управления звуком"
         };
         _tray.DoubleClick += (_, _) => RestoreFromTray();
-
         var menu = new WinForms.ContextMenuStrip();
         menu.Items.Add("Открыть SoundDock", null, (_, _) => RestoreFromTray());
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add("Выход", null, (_, _) => ExitApp());
         _tray.ContextMenuStrip = menu;
+
+        _main.Show();
     }
 
-    private void OnHideToTray()
-    {
-        _main?.Hide();
-        if (_tray != null)
-            _tray.ShowBalloonTip(1500, "SoundDock", "Виджет свёрнут в трей. Двойной клик — открыть.", WinForms.ToolTipIcon.Info);
-    }
+    private void HideToTray() => _main?.Hide();
 
     private void RestoreFromTray()
     {
         if (_main == null) return;
         _main.Show();
+        if (_main.WindowState == WindowState.Minimized) _main.WindowState = WindowState.Normal;
         _main.Activate();
     }
 
     private void ExitApp()
     {
-        if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
+        _main?.PrepareForExit();
         Shutdown();
     }
 
-    /// <summary>Рисуем иконку-динамик 32×32 для трея (в .NET нет SystemIcons.Volume).</summary>
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        _main?.PrepareForExit();
+        base.OnSessionEnding(e);
+    }
+
     private static System.Drawing.Icon MakeTrayIcon()
     {
-        using var bmp = new System.Drawing.Bitmap(32, 32);
-        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        using var bitmap = new System.Drawing.Bitmap(32, 32);
+        using (var graphics = System.Drawing.Graphics.FromImage(bitmap))
         {
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(System.Drawing.Color.Transparent);
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            graphics.Clear(System.Drawing.Color.Transparent);
             using var brush = new System.Drawing.SolidBrush(System.Drawing.Color.White);
             var body = new[]
             {
@@ -76,18 +108,33 @@ public partial class App : System.Windows.Application
                 new System.Drawing.Point(17, 6), new System.Drawing.Point(17, 26),
                 new System.Drawing.Point(11, 20), new System.Drawing.Point(5, 20)
             };
-            g.FillPolygon(brush, body);
+            graphics.FillPolygon(brush, body);
             using var pen = new System.Drawing.Pen(System.Drawing.Color.White, 2);
-            g.DrawArc(pen, 19, 9, 8, 14, -60, 120);
-            g.DrawArc(pen, 23, 5, 12, 22, -60, 120);
+            graphics.DrawArc(pen, 19, 9, 8, 14, -60, 120);
+            graphics.DrawArc(pen, 23, 5, 12, 22, -60, 120);
         }
-        return System.Drawing.Icon.FromHandle(bmp.GetHicon());
+        IntPtr handle = bitmap.GetHicon();
+        try { return (System.Drawing.Icon)System.Drawing.Icon.FromHandle(handle).Clone(); }
+        finally { DestroyIcon(handle); }
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
-        _tray?.Dispose();
+        if (_tray != null)
+        {
+            _tray.Visible = false;
+            _tray.ContextMenuStrip?.Dispose();
+            _tray.Dispose();
+        }
+        _trayIcon?.Dispose();
+        if (_ownsMutex) _mutex?.ReleaseMutex();
         _mutex?.Dispose();
         base.OnExit(e);
     }
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr handle);
 }
+
+
+

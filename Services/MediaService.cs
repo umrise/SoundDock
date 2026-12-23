@@ -1,199 +1,361 @@
-using Windows.Foundation;
+using System.Diagnostics;
+using System.Windows.Threading;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
 
 namespace SoundDock.Services;
 
-/// <summary>Медиа-сессия через GlobalSystemMediaTransportControlsSessionManager (SMTC).</summary>
+public sealed record MediaSessionItem(string Id, string Name);
+
+/// <summary>Управление системными медиасессиями. Состояние читается и обновляется на UI-потоке.</summary>
 public sealed class MediaService : IDisposable
 {
+    private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
+    private readonly List<(MediaSessionItem Item, GlobalSystemMediaTransportControlsSession Session)> _sessions = new();
     private GlobalSystemMediaTransportControlsSessionManager? _manager;
     private GlobalSystemMediaTransportControlsSession? _session;
-    private GlobalSystemMediaTransportControlsSessionMediaProperties? _props;
-    private TypedEventHandler<GlobalSystemMediaTransportControlsSessionManager, CurrentSessionChangedEventArgs>? _onCurrentSessionChanged;
-    private TypedEventHandler<GlobalSystemMediaTransportControlsSessionManager, SessionsChangedEventArgs>? _onSessionsChanged;
+    private GlobalSystemMediaTransportControlsSessionMediaProperties? _properties;
+    private GlobalSystemMediaTransportControlsSessionPlaybackInfo? _playback;
+    private GlobalSystemMediaTransportControlsSessionTimelineProperties? _timeline;
+    private TimeSpan _anchorPosition;
+    private long _anchorTimestamp;
+    private bool _initializing;
+    private bool _disposed;
+    private long _metadataRequest;
 
     public event Action? StateChanged;
     public event Action<IRandomAccessStreamReference?>? ThumbnailChanged;
 
+    public IReadOnlyList<MediaSessionItem> Sessions => _sessions.Select(entry => entry.Item).ToArray();
+    public string? SelectedSessionId { get; private set; }
+    public string? CurrentSessionId { get; private set; }
+    public long MediaVersion { get; private set; }
     public bool HasSession => _session != null;
-    private GlobalSystemMediaTransportControlsSessionPlaybackControls? Controls
-    {
-        get { try { return _session?.GetPlaybackInfo()?.Controls; } catch { return null; } }
-    }
-    public bool CanPlayPause => Controls?.IsPlayPauseToggleEnabled ?? false;
-    public bool CanPrev => Controls?.IsPreviousEnabled ?? false;
-    public bool CanNext => Controls?.IsNextEnabled ?? false;
-    public bool HasTimeline
-    {
-        get { try { return _session?.GetTimelineProperties() != null; } catch { return false; } }
-    }
-
-    public string? Title { get { try { return _props?.Title; } catch { return null; } } }
-    public string? Artist { get { try { return _props?.Artist; } catch { return null; } } }
-
-    public bool IsPlaying
-    {
-        get
-        {
-            try
-            {
-                return _session?.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
-            }
-            catch { return false; }
-        }
-    }
-
-    // Кэш позиции: некоторые плееры (SMTC-источники) не обновляют Position
-    // в реальном времени — значение замирает. Тогда локально интерполируем:
-    // Position = последняя известная позиция + время с момента её получения.
-    private TimeSpan _reportedPos = TimeSpan.Zero;   // значение от плеера при последнем обновлении
-    private DateTime _reportedAt = DateTime.MinValue; // когда его получили
-    private TimeSpan _reportedEnd = TimeSpan.Zero;
-    private bool _wasPlaying;                         // предыдущее состояние воспроизведения
+    public string? Title => _properties?.Title;
+    public string? Artist => _properties?.Artist;
+    public bool IsPlaying => _playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+    private GlobalSystemMediaTransportControlsSessionPlaybackControls? Controls => _playback?.Controls;
+    private double PlaybackRate => _playback?.PlaybackRate is double rate && double.IsFinite(rate) && rate != 0 ? rate : 1.0;
+    public bool CanPlayPause => Controls?.IsPlayPauseToggleEnabled == true ||
+        (IsPlaying ? Controls?.IsPauseEnabled == true : Controls?.IsPlayEnabled == true);
+    public bool CanPrev => Controls?.IsPreviousEnabled == true;
+    public bool CanNext => Controls?.IsNextEnabled == true;
+    public bool HasTimeline => _timeline != null && _timeline.EndTime > _timeline.StartTime;
+    public bool CanSeek => HasTimeline && Controls?.IsPlaybackPositionEnabled == true &&
+        MaxSeekTime > MinSeekTime;
+    public TimeSpan? StartTime => HasTimeline ? _timeline!.StartTime : null;
+    public TimeSpan? EndTime => HasTimeline ? _timeline!.EndTime : null;
+    public TimeSpan? MinSeekTime => HasTimeline
+        ? Clamp(_timeline!.MinSeekTime, _timeline.StartTime, _timeline.EndTime) : null;
+    public TimeSpan? MaxSeekTime => HasTimeline
+        ? Clamp(_timeline!.MaxSeekTime, _timeline.StartTime, _timeline.EndTime) : null;
 
     public TimeSpan? Position
     {
         get
         {
-            try
+            if (!HasTimeline) return null;
+            var position = _anchorPosition;
+            if (IsPlaying)
             {
-                if (_session == null) return null;
-                var t = _session.GetTimelineProperties();
-                if (t == null) return null;
-
-                var playing = IsPlaying;
-
-                // плеер сдвинул позицию сам (seek, смена трека) — сбрасываем базу
-                if (t.Position != _reportedPos)
-                {
-                    _reportedPos = t.Position;
-                    _reportedAt = DateTime.Now;
-                }
-                _reportedEnd = t.EndTime;
-
-                // возобновили после паузы — отсчёт заново, иначе пауза попалает в позицию
-                if (playing && !_wasPlaying)
-                {
-                    _reportedAt = DateTime.Now;
-                    _reportedPos = t.Position;
-                }
-                _wasPlaying = playing;
-
-                if (!playing || _reportedAt == DateTime.MinValue) return _reportedPos;
-
-                var pos = _reportedPos + (DateTime.Now - _reportedAt);
-                if (pos > _reportedEnd) pos = _reportedEnd;
-                return pos;
+                var elapsed = Stopwatch.GetElapsedTime(_anchorTimestamp).TotalSeconds;
+                var rate = PlaybackRate;
+                var seconds = Math.Clamp(position.TotalSeconds + elapsed * rate,
+                    _timeline!.StartTime.TotalSeconds, _timeline.EndTime.TotalSeconds);
+                position = TimeSpan.FromSeconds(seconds);
             }
-            catch { return null; }
+            return Clamp(position, _timeline!.StartTime, _timeline.EndTime);
         }
     }
 
-    public TimeSpan? EndTime
+    public void Init()
     {
-        get
-        {
-            try { return _session?.GetTimelineProperties()?.EndTime; }
-            catch { return null; }
-        }
+        if (!_disposed && !_initializing && _manager == null)
+            _ = InitializeAsync();
     }
 
-    public async void Init()
+    private async Task InitializeAsync()
     {
+        _initializing = true;
         try
         {
-            _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
-            _onCurrentSessionChanged = (_, _) => SwitchToCurrent();
-            _onSessionsChanged = (_, _) => SwitchToCurrent();
-            _manager.CurrentSessionChanged += _onCurrentSessionChanged;
-            _manager.SessionsChanged += _onSessionsChanged;
-            SwitchToCurrent();
+            var manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            if (_disposed) return;
+            _manager = manager;
+            manager.CurrentSessionChanged += OnCurrentSessionChanged;
+            manager.SessionsChanged += OnSessionsChanged;
+            RefreshSessions();
         }
-        catch { _manager = null; StateChanged?.Invoke(); }
+        catch (Exception ex)
+        {
+            Trace.WriteLine(ex);
+            if (!_disposed) StateChanged?.Invoke();
+        }
+        finally { _initializing = false; }
     }
 
-    private void SwitchToCurrent()
+    public void SelectSession(string? id)
     {
-        Unhook();
-        try { _session = _manager?.GetCurrentSession(); } catch { _session = null; }
-        // Фолбэк: если «текущей сессии» нет (например, Яндекс Музыка ещё не стала current),
-        // берём сессию, которая сейчас играет.
-        if (_session == null && _manager != null)
+        if (_disposed) return;
+        SelectedSessionId = string.IsNullOrEmpty(id) ? null : id;
+        RefreshSessions();
+    }
+
+    private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args)
+        => Post(RefreshSessions);
+
+    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args)
+        => Post(RefreshSessions);
+
+    private void Post(Action action)
+    {
+        if (_dispatcher.HasShutdownStarted) return;
+        _dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
         {
-            foreach (var s in _manager.GetSessions())
+            if (!_disposed) action();
+        }));
+    }
+
+    private void RefreshSessions()
+    {
+        if (_manager == null || _disposed) return;
+        try
+        {
+            var current = _manager.GetCurrentSession();
+            var active = _manager.GetSessions();
+            var oldSessions = _sessions.ToArray();
+            _sessions.Clear();
+            var usedIds = new HashSet<string>();
+            foreach (var session in active)
             {
-                try
+                var source = session.SourceAppUserModelId;
+                var prior = oldSessions.FirstOrDefault(entry => Equals(entry.Session, session));
+                var id = prior.Item?.Id;
+                if (id == null || !usedIds.Add(id))
                 {
-                    if (s.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
-                    { _session = s; break; }
+                    var index = 1;
+                    do { id = source + "#" + index++; } while (!usedIds.Add(id));
                 }
-                catch { }
+                var name = FriendlyName(source);
+                if (_sessions.Any(entry => entry.Item.Name == name))
+                    name += " (" + id.Substring(id.LastIndexOf('#') + 1) + ")";
+                _sessions.Add((new MediaSessionItem(id, name), session));
             }
+
+            var target = _sessions.FindIndex(entry => entry.Item.Id == SelectedSessionId);
+            if (SelectedSessionId != null && target < 0) SelectedSessionId = null;
+            if (target < 0 && current != null)
+                target = _sessions.FindIndex(entry => Equals(entry.Session, current));
+            if (target < 0)
+                target = _sessions.FindIndex(entry => ReadPlayback(entry.Session)?.PlaybackStatus ==
+                    GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing);
+            if (target < 0 && _sessions.Count > 0) target = 0;
+
+            if (target < 0) SwitchSession(null, null);
+            else SwitchSession(_sessions[target].Session, _sessions[target].Item.Id);
         }
-        // новая сессия/трек — сбрасываем кэш интерполяции
-        _reportedPos = TimeSpan.Zero;
-        _reportedAt = DateTime.MinValue;
-        _reportedEnd = TimeSpan.Zero;
-        _wasPlaying = false;
-        if (_session != null)
+        catch (Exception ex)
         {
-            _session.PlaybackInfoChanged += OnPlaybackChanged;
-            _session.TimelinePropertiesChanged += OnTimelineChanged;
-            _session.MediaPropertiesChanged += OnMediaChanged;
+            Trace.WriteLine(ex);
+            _sessions.Clear();
+            SelectedSessionId = null;
+            SwitchSession(null, null);
         }
         StateChanged?.Invoke();
-        _ = LoadThumbAsync();
+    }
+
+    private static string FriendlyName(string source)
+    {
+        if (string.IsNullOrWhiteSpace(source)) return "Медиаплеер";
+        var file = System.IO.Path.GetFileName(source);
+        if (file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            return System.IO.Path.GetFileNameWithoutExtension(file);
+        return file.Split('!')[0];
+    }
+
+    private static GlobalSystemMediaTransportControlsSessionPlaybackInfo? ReadPlayback(
+        GlobalSystemMediaTransportControlsSession session)
+    {
+        try { return session.GetPlaybackInfo(); }
+        catch (Exception ex) { Trace.WriteLine(ex); return null; }
+    }
+
+    private void SwitchSession(GlobalSystemMediaTransportControlsSession? session, string? id)
+    {
+        if (Equals(_session, session))
+        {
+            CurrentSessionId = id;
+            return;
+        }
+        Unhook();
+        _session = session;
+        CurrentSessionId = id;
+        MediaVersion++;
+        _metadataRequest++;
+        _properties = null;
+        _playback = null;
+        _timeline = null;
+        _anchorPosition = TimeSpan.Zero;
+        ThumbnailChanged?.Invoke(null);
+        if (session == null) return;
+
+        session.PlaybackInfoChanged += OnPlaybackChanged;
+        session.TimelinePropertiesChanged += OnTimelineChanged;
+        session.MediaPropertiesChanged += OnMediaChanged;
+        RefreshTimeline();
+        _ = LoadPropertiesAsync(session, ++_metadataRequest);
     }
 
     private void Unhook()
     {
         if (_session == null) return;
-        _session.PlaybackInfoChanged -= OnPlaybackChanged;
-        _session.TimelinePropertiesChanged -= OnTimelineChanged;
-        _session.MediaPropertiesChanged -= OnMediaChanged;
-    }
-
-    private void OnPlaybackChanged(GlobalSystemMediaTransportControlsSession s, object e) => StateChanged?.Invoke();
-    private void OnTimelineChanged(GlobalSystemMediaTransportControlsSession s, object e) => StateChanged?.Invoke();
-    private void OnMediaChanged(GlobalSystemMediaTransportControlsSession s, object e) { StateChanged?.Invoke(); _ = LoadThumbAsync(); }
-
-    private async System.Threading.Tasks.Task LoadThumbAsync()
-    {
         try
         {
-            if (_session == null) { _props = null; ThumbnailChanged?.Invoke(null); StateChanged?.Invoke(); return; }
-            _props = await _session.TryGetMediaPropertiesAsync();
-            ThumbnailChanged?.Invoke(_props?.Thumbnail);
+            _session.PlaybackInfoChanged -= OnPlaybackChanged;
+            _session.TimelinePropertiesChanged -= OnTimelineChanged;
+            _session.MediaPropertiesChanged -= OnMediaChanged;
+        }
+        catch (Exception ex) { Trace.WriteLine(ex); }
+    }
+
+    private void OnPlaybackChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
+        => Post(() => RefreshIfCurrent(sender));
+
+    private void OnTimelineChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
+        => Post(() => RefreshIfCurrent(sender));
+
+    private void OnMediaChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
+        => Post(() =>
+        {
+            if (!Equals(_session, sender)) return;
+            MediaVersion++;
+            RefreshTimeline(reset: true);
+            _ = LoadPropertiesAsync(sender, ++_metadataRequest);
             StateChanged?.Invoke();
-        }
-        catch { _props = null; ThumbnailChanged?.Invoke(null); StateChanged?.Invoke(); }
+        });
+
+    private void RefreshIfCurrent(GlobalSystemMediaTransportControlsSession sender)
+    {
+        if (!Equals(_session, sender)) return;
+        RefreshTimeline();
+        StateChanged?.Invoke();
     }
 
-    public async System.Threading.Tasks.Task PlayPauseToggle() { if (_session != null) await _session.TryTogglePlayPauseAsync(); }
-    public async System.Threading.Tasks.Task Next() { if (_session != null) await _session.TrySkipNextAsync(); }
-    public async System.Threading.Tasks.Task Prev() { if (_session != null) await _session.TrySkipPreviousAsync(); }
-    public async System.Threading.Tasks.Task Seek(double seconds) { if (_session != null) await _session.TryChangePlaybackPositionAsync((long)(seconds * 10_000_000)); }
-
-    public async System.Threading.Tasks.Task<IRandomAccessStreamReference?> GetThumbnailStream()
+    private void RefreshTimeline(bool reset = false)
     {
+        if (_session == null) return;
+        var precedingPosition = Position;
+        var precedingTimeline = _timeline;
+        var wasPlaying = IsPlaying;
+        var precedingRate = PlaybackRate;
+        _playback = ReadPlayback(_session);
+        try { _timeline = _session.GetTimelineProperties(); }
+        catch (Exception ex) { Trace.WriteLine(ex); _timeline = null; }
+        if (!HasTimeline) return;
+
+        var timeline = _timeline!;
+        var position = timeline.Position;
+        if (!reset && precedingTimeline != null && precedingTimeline.LastUpdatedTime == timeline.LastUpdatedTime &&
+            precedingTimeline.Position == position && precedingTimeline.StartTime == timeline.StartTime &&
+            precedingTimeline.EndTime == timeline.EndTime && precedingPosition.HasValue)
+        {
+            // Повторные события с неизменившейся позицией не должны сбрасывать интерполяцию.
+            // При паузе или возобновлении фиксируем текущую позицию, дожидаясь нового таймлайна.
+            if (wasPlaying != IsPlaying || precedingRate != PlaybackRate) SetAnchor(precedingPosition.Value);
+            return;
+        }
+        else if (IsPlaying)
+        {
+            var elapsed = Math.Max(0, (DateTimeOffset.UtcNow - timeline.LastUpdatedTime).TotalSeconds);
+            var rate = PlaybackRate;
+            position = TimeSpan.FromSeconds(Math.Clamp(position.TotalSeconds + elapsed * rate,
+                timeline.StartTime.TotalSeconds, timeline.EndTime.TotalSeconds));
+        }
+        SetAnchor(Clamp(position, timeline.StartTime, timeline.EndTime));
+    }
+
+    private void SetAnchor(TimeSpan position)
+    {
+        _anchorPosition = position;
+        _anchorTimestamp = Stopwatch.GetTimestamp();
+    }
+
+    private static TimeSpan Clamp(TimeSpan value, TimeSpan min, TimeSpan max) =>
+        value < min ? min : value > max ? max : value;
+
+    private async Task LoadPropertiesAsync(GlobalSystemMediaTransportControlsSession session, long request)
+    {
+        GlobalSystemMediaTransportControlsSessionMediaProperties? properties = null;
+        try { properties = await session.TryGetMediaPropertiesAsync(); }
+        catch (Exception ex) { Trace.WriteLine(ex); }
+        if (_disposed || request != _metadataRequest || !Equals(_session, session)) return;
+        _properties = properties;
+        ThumbnailChanged?.Invoke(properties?.Thumbnail);
+        StateChanged?.Invoke();
+    }
+
+    public Task PlayPauseToggle()
+    {
+        if (!CanPlayPause || _session == null) return Task.CompletedTask;
+        var session = _session;
+        if (Controls?.IsPlayPauseToggleEnabled == true)
+            return RunCommand(session, async () => await session.TryTogglePlayPauseAsync());
+        if (IsPlaying) return RunCommand(session, async () => await session.TryPauseAsync());
+        return RunCommand(session, async () => await session.TryPlayAsync());
+    }
+
+    public Task Next() => CanNext && _session is { } session
+        ? RunCommand(session, async () => await session.TrySkipNextAsync()) : Task.CompletedTask;
+
+    public Task Prev() => CanPrev && _session is { } session
+        ? RunCommand(session, async () => await session.TrySkipPreviousAsync()) : Task.CompletedTask;
+
+    public async Task Seek(double seconds)
+    {
+        if (!CanSeek || !double.IsFinite(seconds) || _session is not { } session ||
+            MinSeekTime is not { } min || MaxSeekTime is not { } max) return;
+
+        var target = TimeSpan.FromSeconds(Math.Clamp(seconds, min.TotalSeconds, max.TotalSeconds));
+        var version = MediaVersion;
         try
         {
-            if (_session == null) return null;
-            var props = await _session.TryGetMediaPropertiesAsync();
-            return props?.Thumbnail;
+            if (await session.TryChangePlaybackPositionAsync(target.Ticks) &&
+                !_disposed && Equals(_session, session) && version == MediaVersion)
+            {
+                SetAnchor(target);
+                StateChanged?.Invoke();
+            }
         }
-        catch { return null; }
+        catch (Exception ex) { Trace.WriteLine(ex); }
     }
+
+    private async Task RunCommand(GlobalSystemMediaTransportControlsSession session, Func<Task<bool>> command)
+    {
+        try { await command(); }
+        catch (Exception ex) { Trace.WriteLine(ex); }
+        if (!_disposed && Equals(_session, session)) RefreshIfCurrent(session);
+    }
+
+    public Task<IRandomAccessStreamReference?> GetThumbnailStream() => Task.FromResult(_properties?.Thumbnail);
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _metadataRequest++;
         Unhook();
-        if (_manager != null && _onCurrentSessionChanged != null)
-            _manager.CurrentSessionChanged -= _onCurrentSessionChanged;
-        if (_manager != null && _onSessionsChanged != null)
-            _manager.SessionsChanged -= _onSessionsChanged;
-        _onCurrentSessionChanged = null;
-        _onSessionsChanged = null;
+        if (_manager != null)
+        {
+            try
+            {
+                _manager.CurrentSessionChanged -= OnCurrentSessionChanged;
+                _manager.SessionsChanged -= OnSessionsChanged;
+            }
+            catch (Exception ex) { Trace.WriteLine(ex); }
+        }
+        _sessions.Clear();
+        _session = null;
+        _manager = null;
+        _properties = null;
     }
 }
