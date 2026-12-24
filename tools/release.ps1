@@ -79,11 +79,12 @@ foreach ($asset in @(
     @{ path = $zipPath;     name = $zipName;    type = "application/zip" },
     @{ path = $manifestPath; name = "update.json"; type = "application/json" }
 )) {
-    $bytes = [System.IO.File]::ReadAllBytes($asset.path)
-    $assetHeaders = $headers.Clone(); $assetHeaders["Content-Type"] = $asset.type
-    Invoke-RestMethod -Method Post -Headers $assetHeaders `
-        -Uri "https://api.github.com/repos/$Repo/releases/$($release.id)/assets?name=$($asset.name)" `
-        -Body $bytes | Out-Null
+    # Загрузка через curl.exe на uploads.github.com: Invoke-RestMethod с бинарным телом даёт 404.
+    $out = & curl.exe -s -X POST -H "Authorization: Bearer $Token" -H "Content-Type: $($asset.type)" `
+        --data-binary "@$($asset.path)" `
+        "https://uploads.github.com/repos/$Repo/releases/$($release.id)/assets?name=$($asset.name)" `
+        -w "%{http_code}" -o (Join-Path $outDir "upload-$($asset.name).json")
+    if ($out -notmatch "201$") { throw "Не загружен ассет $($asset.name) (HTTP $out)" }
 }
 
 Write-Host "Готово: https://github.com/$Repo/releases/tag/v$Version"

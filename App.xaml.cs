@@ -21,6 +21,9 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // Restarted after an update: confirm startup so the installer helper can finish.
+        Services.UpdateService.ConfirmStarted(e.Args);
+
         using (var updateGuard = new Mutex(false, Services.UpdateService.UpdateMutexName))
         {
             bool acquired = false;
