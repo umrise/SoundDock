@@ -50,6 +50,8 @@ $manifest = [ordered]@{
 $manifestPath = Join-Path $outDir "update.json"
 [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json),
     (New-Object System.Text.UTF8Encoding($false)))
+# Копия манифеста в корне SoundDock — она попадёт в корень публичного репо и отдаваться через GitHub Pages.
+Copy-Item $manifestPath (Join-Path $appDir "update.json") -Force
 
 # 4. Git: коммит состояния SoundDock, subtree split, push в публичный репо.
 if (git -C $repoRoot status --porcelain -- SoundDock) {
@@ -89,3 +91,4 @@ foreach ($asset in @(
 
 Write-Host "Готово: https://github.com/$Repo/releases/tag/v$Version"
 Write-Host "Манифест: https://github.com/$Repo/releases/latest/download/update.json"
+Write-Host "Манифест (Pages): https://xaomi5p-bit.github.io/SoundDock/update.json"
