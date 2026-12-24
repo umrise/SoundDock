@@ -97,6 +97,9 @@ public partial class MainWindow : Window
         TopmostCheck.IsChecked = Topmost;
         AutoStartCheck.IsChecked = ReadAutoStart();
         UpdateUrlBox.Text = _settings.UpdateManifestUrl ?? "";
+        var version = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version
+            ?? System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+        VersionText.Text = version is null ? "SoundDock" : $"SoundDock {version.Major}.{version.Minor}.{version.Build}";
         UpdateStatus.Text = string.IsNullOrWhiteSpace(_settings.UpdateManifestUrl)
             ? "Ожидание проверки (по умолчанию: GitHub)" : "Ожидание проверки";
         _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
@@ -752,7 +755,7 @@ public partial class MainWindow : Window
     private void ShowUpdates_Click(object sender, RoutedEventArgs e)
     {
         if (!_expanded) SetExpanded(true, animate: true, save: true);
-        UpdateInstallLink.BringIntoView();
+        UpdateInstallButton.BringIntoView();
     }
 
     private async void UpdateCheck_Click(object sender, RoutedEventArgs e)
@@ -781,7 +784,7 @@ public partial class MainWindow : Window
         if (_updateBusy || _disposed) return;
         _availableUpdate = null;
         HeaderUpdateLink.Visibility = Visibility.Collapsed;
-        UpdateInstallLink.Visibility = Visibility.Collapsed;
+        UpdateInstallButton.Visibility = Visibility.Collapsed;
         string manifestUrl = string.IsNullOrWhiteSpace(_settings.UpdateManifestUrl)
             ? UpdateService.DefaultManifestUrl : _settings.UpdateManifestUrl;
         _updateBusy = true;
@@ -793,8 +796,9 @@ public partial class MainWindow : Window
             if (_disposed) return;
             SetUpdateStatus(_availableUpdate is null ? "Установлена последняя версия"
                 : $"Доступна версия {_availableUpdate.Version}");
-            UpdateInstallLink.Visibility = _availableUpdate is null ? Visibility.Collapsed : Visibility.Visible;
-            HeaderUpdateLink.Visibility = UpdateInstallLink.Visibility;
+            UpdateInstallButton.Visibility = _availableUpdate is null ? Visibility.Collapsed : Visibility.Visible;
+            if (_availableUpdate is not null) UpdateInstallButton.Content = $"Обновить {_availableUpdate.Version}";
+            HeaderUpdateLink.Visibility = UpdateInstallButton.Visibility;
         }
         catch (Exception ex)
         {
@@ -812,11 +816,13 @@ public partial class MainWindow : Window
         if (_updateBusy || _availableUpdate is null || _disposed) return;
         _updateBusy = true;
         UpdateCheckButton.IsEnabled = false;
-        UpdateInstallLink.Visibility = Visibility.Collapsed;
+        UpdateInstallButton.Visibility = Visibility.Collapsed;
         SetUpdateStatus("Скачивание и проверка обновления…");
+        ShowUpdateHud(true);
+        var progress = new Progress<UpdateProgress>(OnUpdateProgress);
         try
         {
-            await UpdateService.InstallAsync(_availableUpdate, _updateCancellation.Token);
+            await UpdateService.InstallAsync(_availableUpdate, progress, _updateCancellation.Token);
             if (_disposed) return;
             PrepareForExit();
             System.Windows.Application.Current.Shutdown();
@@ -826,15 +832,68 @@ public partial class MainWindow : Window
             if (!_disposed)
             {
                 SetUpdateStatus($"Обновление не установлено: {ex.Message}");
-                UpdateInstallLink.Visibility = Visibility.Visible;
+                UpdateInstallButton.Visibility = Visibility.Visible;
             }
         }
         finally
         {
+            ShowUpdateHud(false);
             _updateBusy = false;
             if (!_disposed) UpdateCheckButton.IsEnabled = true;
         }
     }
+
+    private void ShowUpdateHud(bool visible)
+    {
+        HudOverlay.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        if (visible)
+        {
+            HudProgress.IsIndeterminate = true;
+            HudProgress.Value = 0;
+            HudText.Text = "Подготовка обновления…";
+        }
+    }
+
+    private void OnUpdateProgress(UpdateProgress progress)
+    {
+        if (_disposed) return;
+        switch (progress.Phase)
+        {
+            case UpdatePhase.Downloading:
+                long total = progress.Total ?? 0;
+                if (total > 0)
+                {
+                    HudProgress.IsIndeterminate = false;
+                    HudProgress.Maximum = 100;
+                    HudProgress.Value = Math.Min(100, progress.Received * 100.0 / total);
+                }
+                else
+                {
+                    HudProgress.IsIndeterminate = true;
+                }
+                HudText.Text = _availableUpdate is null
+                    ? $"Загрузка… {FormatBytes(progress.Received)}"
+                    : $"Загрузка {_availableUpdate.Version}… {FormatBytes(progress.Received)} из {FormatBytes(total)}";
+                break;
+            case UpdatePhase.Verifying:
+                HudProgress.IsIndeterminate = true;
+                HudText.Text = "Проверка архива…";
+                break;
+            case UpdatePhase.Extracting:
+                HudProgress.IsIndeterminate = true;
+                HudText.Text = "Распаковка…";
+                break;
+            case UpdatePhase.Installing:
+                HudProgress.IsIndeterminate = true;
+                HudText.Text = "Установка и перезапуск…";
+                break;
+        }
+    }
+
+    private static string FormatBytes(long bytes) =>
+        bytes >= 1024 * 1024 ? $"{bytes / 1024.0 / 1024.0:0.#} МБ"
+        : bytes >= 1024 ? $"{bytes / 1024.0:0.#} КБ"
+        : $"{bytes} Б";
 
     public void PrepareForExit() => _allowClose = true;
 

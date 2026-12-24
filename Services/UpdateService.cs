@@ -12,6 +12,10 @@ namespace SoundDock.Services;
 
 public sealed record UpdateInfo(Version Version, Uri DownloadUrl, string Sha256, long? Size);
 
+public enum UpdatePhase { Downloading, Verifying, Extracting, Installing }
+
+public sealed record UpdateProgress(UpdatePhase Phase, long Received, long? Total);
+
 public static class UpdateService
 {
     private const long MaxDownload = 512L * 1024 * 1024;
@@ -104,9 +108,11 @@ public static class UpdateService
         throw new InvalidDataException("Слишком много перенаправлений.");
     }
 
-    private static async Task CopyLimitedAsync(HttpResponseMessage response, Stream output, long limit, CancellationToken token)
+    private static async Task CopyLimitedAsync(HttpResponseMessage response, Stream output, long limit,
+        CancellationToken token, Action<long, long?>? report = null)
     {
-        if (response.Content.Headers.ContentLength > limit)
+        long? total = response.Content.Headers.ContentLength;
+        if (total > limit)
             throw new InvalidDataException("Превышен допустимый размер обновления.");
         await using var input = await response.Content.ReadAsStreamAsync(token);
         byte[] buffer = new byte[81920];
@@ -117,10 +123,12 @@ public static class UpdateService
             received += read;
             if (received > limit) throw new InvalidDataException("Превышен допустимый размер обновления.");
             await output.WriteAsync(buffer.AsMemory(0, read), token);
+            report?.Invoke(received, total);
         }
     }
 
-    public static async Task InstallAsync(UpdateInfo update, CancellationToken cancellationToken = default)
+    public static async Task InstallAsync(UpdateInfo update, IProgress<UpdateProgress>? progress = null,
+        CancellationToken cancellationToken = default)
     {
         ValidateInfo(update);
         if (Normalize(update.Version) <= CurrentVersion)
@@ -141,21 +149,25 @@ public static class UpdateService
                 timeout.CancelAfter(TimeSpan.FromMinutes(10));
                 using var response = await GetAsync(update.DownloadUrl, timeout.Token);
                 await using var output = File.Create(zip);
-                await CopyLimitedAsync(response, output, update.Size ?? MaxDownload, timeout.Token);
+                await CopyLimitedAsync(response, output, update.Size ?? MaxDownload, timeout.Token,
+                    (received, total) => progress?.Report(new UpdateProgress(UpdatePhase.Downloading, received, total)));
                 if (update.Size.HasValue && output.Length != update.Size.Value)
                     throw new InvalidDataException("Размер скачанного архива не совпадает.");
             }
+            progress?.Report(new UpdateProgress(UpdatePhase.Verifying, 0, null));
             await using (var input = File.OpenRead(zip))
             {
                 string hash = Convert.ToHexString(await SHA256.HashDataAsync(input, cancellationToken));
                 if (!string.Equals(hash, update.Sha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Контрольная сумма архива не совпадает.");
             }
+            progress?.Report(new UpdateProgress(UpdatePhase.Extracting, 0, null));
             string payload = Path.Combine(stage, "payload");
             await Task.Run(() => ExtractPackage(zip, payload, cancellationToken), cancellationToken);
             VerifyInstallation(payload, Normalize(update.Version));
             File.Delete(zip);
 
+            progress?.Report(new UpdateProgress(UpdatePhase.Installing, 0, null));
             using var parent = Process.GetCurrentProcess();
             var state = new ApplyState(parent.Id, parent.StartTime.ToUniversalTime().Ticks, target, update.Version.ToString());
             string statePath = Path.Combine(stage, "state.json");
