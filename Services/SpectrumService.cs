@@ -13,13 +13,13 @@ public sealed class SpectrumService : IDisposable
     private const double StaleSeconds = .5;
     private const double PollSeconds = .7;
     private const double RetrySeconds = 3;
-    private const double AttackSeconds = .025;
-    private const double ReleaseSeconds = .115;
+    private const double AttackSeconds = .035;
+    private const double ReleaseSeconds = .20;
 
     private readonly OutputService _output;
     private readonly AutoResetEvent _wake = new(false);
     private readonly Thread _worker;
-    private CaptureRequest _request = new(0, false, false, null, false, false, 0);
+    private CaptureRequest _request = new(0, false, false, null, false, false, 0, null);
     private CaptureView? _view;
 
     // UI-owned display state. The worker exclusively owns endpoint enumeration,
@@ -31,7 +31,8 @@ public sealed class SpectrumService : IDisposable
     private CaptureSession? _displaySession;
 
     private sealed record CaptureRequest(long Generation, bool Enabled, bool Quit,
-        string? DefaultId, bool DefaultAvailable, bool DefaultMuted, float DefaultVolume);
+        string? DefaultId, bool DefaultAvailable, bool DefaultMuted, float DefaultVolume,
+        string? ProcessAumid);
 
     private sealed record CaptureView(long Generation, string? TargetId, CaptureSession? Session,
         IReadOnlyList<SpectrumEndpointReading> Endpoints, int OpenAttempts, int FormatIndex,
@@ -51,6 +52,26 @@ public sealed class SpectrumService : IDisposable
     private int _openAttempts;
     private CaptureSignalState _signalState = CaptureSignalState.NoPackets;
 
+    // Per-process capture state (AUMID-привязанный источник). Владелец — worker.
+    private string? _processAumid;
+    private string? _processAumidActive;
+    private ProcessLoopbackCapture? _processCapture;
+    private SpectrumAnalyzer? _processAnalyzer;
+    private readonly object _processSnapshotLock = new();
+    private readonly float[] _processLevels = new float[BandCount];
+    private float _processRawBass;
+    private long _processLastPacketTicks;
+    private long _processLastFrameTicks;
+    private bool _processHasSignal;
+    private CaptureSignalState _processSignalState = CaptureSignalState.NoPackets;
+    private string? _processLabel;
+    private bool _processBrowser;
+    private uint _processPid;
+    private long _processLastRetry;
+    private long _processLastAliveCheck;
+    private int _processOpenAttempts;
+    private string? _processError;
+
     public SpectrumService(OutputService output)
     {
         _output = output;
@@ -69,18 +90,32 @@ public sealed class SpectrumService : IDisposable
         if (!_disposed) RequestCapture(true);
     }
 
+    /// <summary>AUMID закреплённой медиасессии; null — режим общего render-эндпойнта.</summary>
+    public string? ProcessAumid
+    {
+        get => _processAumid;
+        set
+        {
+            if (string.Equals(_processAumid, value, StringComparison.Ordinal)) return;
+            _processAumid = value;
+            if (!_disposed) RequestCapture(Volatile.Read(ref _request).Enabled);
+        }
+    }
+
     private CaptureRequest RequestCapture(bool enabled, bool quit = false)
     {
         // OutputService belongs to the dispatcher. Only cached device properties
         // are copied here; no COM object crosses into the capture worker.
         CaptureRequest old = Volatile.Read(ref _request);
         string? id = enabled && !string.IsNullOrEmpty(_output.DeviceId) ? _output.DeviceId : null;
+        string? processAumid = _processAumid;
         long generation = old.Generation;
-        if (old.Enabled != enabled || !SpectrumEndpointSelector.Same(old.DefaultId, id))
+        if (old.Enabled != enabled || !SpectrumEndpointSelector.Same(old.DefaultId, id) ||
+            !string.Equals(old.ProcessAumid, processAumid, StringComparison.Ordinal))
             generation++;
         var next = new CaptureRequest(generation, enabled, quit, id,
             enabled && _output.IsAvailable, enabled && _output.IsMuted,
-            enabled ? _output.Volume : 0);
+            enabled ? _output.Volume : 0, processAumid);
         if (next != old)
         {
             Volatile.Write(ref _request, next);
@@ -106,8 +141,17 @@ public sealed class SpectrumService : IDisposable
                     generation = request.Generation;
                     if (request.Enabled)
                     {
-                        _defaultId = request.DefaultId;
-                        SetTarget(_defaultId, Stopwatch.GetTimestamp());
+                        if (request.ProcessAumid != null)
+                        {
+                            _processAumidActive = request.ProcessAumid;
+                            _processLastRetry = 0;
+                            OpenProcessTarget(Stopwatch.GetTimestamp());
+                        }
+                        else
+                        {
+                            _defaultId = request.DefaultId;
+                            SetTarget(_defaultId, Stopwatch.GetTimestamp());
+                        }
                     }
                 }
                 if (!request.Enabled)
@@ -123,12 +167,18 @@ public sealed class SpectrumService : IDisposable
         finally
         {
             ReleaseSession();
+            ReleaseProcessCapture();
             _wake.Dispose();
         }
     }
 
     private void RefreshCapture(CaptureRequest request)
     {
+        if (request.ProcessAumid != null)
+        {
+            RefreshProcessCapture(request);
+            return;
+        }
         long now = Stopwatch.GetTimestamp();
         UpdateSignalState(now);
         double pollInterval = _signalState == CaptureSignalState.Signal && !TargetSilenced(request) &&
@@ -198,6 +248,164 @@ public sealed class SpectrumService : IDisposable
         if (_session?.Error is { } error) _lastError = error;
         _formatIndex = (_formatIndex + 1) % 3;
         OpenTarget(now);
+    }
+
+    // ---- Per-process (AUMID) capture ----
+
+    private void RefreshProcessCapture(CaptureRequest request)
+    {
+        long now = Stopwatch.GetTimestamp();
+        UpdateProcessSignalState(now);
+
+        // Закрытие закреплённого приложения: захватить нельзя, статус «Источник недоступен».
+        if (_processCapture != null &&
+            (_processLastAliveCheck == 0 ||
+             Stopwatch.GetElapsedTime(_processLastAliveCheck, now).TotalSeconds >= PollSeconds))
+        {
+            _processLastAliveCheck = now;
+            try
+            {
+                using var process = Process.GetProcessById(unchecked((int)_processPid));
+                if (process.HasExited) throw new InvalidOperationException();
+            }
+            catch
+            {
+                _processLastRetry = 0;
+                ReleaseProcessCapture();
+            }
+        }
+
+        // Ошибка цикла чтения — переподключение с повторным резолвом PID.
+        if (_processCapture is { } live && live.LastError is string captureError)
+        {
+            _processError = captureError;
+            _processLastRetry = 0;
+            ReleaseProcessCapture();
+        }
+
+        // Недоступный источник повторяем: приложение может запуститься позже,
+        // а перезапуск даёт новый PID — резолв всегда свежий.
+        if (_processCapture == null && ProcessRetryDue(Stopwatch.GetTimestamp()))
+            OpenProcessTarget(Stopwatch.GetTimestamp());
+
+        now = Stopwatch.GetTimestamp();
+        UpdateProcessSignalState(now);
+        if (Volatile.Read(ref _request).Generation == request.Generation)
+            Volatile.Write(ref _view, new CaptureView(request.Generation, _processLabel, null,
+                Array.Empty<SpectrumEndpointReading>(), _processOpenAttempts, 0, _processSignalState,
+                _processError, null, GetProcessStatus(now)));
+    }
+
+    private bool ProcessRetryDue(long now) => _processLastRetry == 0 ||
+        Stopwatch.GetElapsedTime(_processLastRetry, now).TotalSeconds >= RetrySeconds;
+
+    private void OpenProcessTarget(long now)
+    {
+        _processLastRetry = now;
+        ReleaseProcessCapture();
+        _processLastPacketTicks = 0;
+        _processLastFrameTicks = 0;
+        _processHasSignal = false;
+        _processRawBass = 0;
+        _processSignalState = CaptureSignalState.NoPackets;
+        lock (_processSnapshotLock) Array.Clear(_processLevels);
+        _processBrowser = false;
+        _processLabel = null;
+        _processError = null;
+        if (string.IsNullOrEmpty(_processAumidActive)) return;
+        try
+        {
+            _processOpenAttempts++;
+            AudioProcessTarget? target = AudioProcessResolver.Resolve(_processAumidActive);
+            if (target is null) return; // «Источник недоступен.» — повтор через RetrySeconds.
+            _processPid = target.Pid;
+            _processLabel = target.Label;
+            _processBrowser = target.IsBrowser;
+
+            var capture = new ProcessLoopbackCapture();
+            capture.DataAvailable += OnProcessData;
+            if (!capture.ActivateProcess(target.Pid))
+            {
+                _processError = capture.LastError ?? "Не удалось активировать захват процесса.";
+                capture.DataAvailable -= OnProcessData;
+                capture.Dispose();
+                return;
+            }
+            _processCapture = capture;
+            _processAnalyzer = new SpectrumAnalyzer(
+                capture.WaveFormat ?? WaveFormat.CreateIeeeFloatWaveFormat(48_000, 2));
+        }
+        catch (Exception ex)
+        {
+            _processError = FormatError(ex);
+            Debug.WriteLine($"Process loopback unavailable: {_processError}");
+        }
+    }
+
+    private void ReleaseProcessCapture()
+    {
+        ProcessLoopbackCapture? capture = _processCapture;
+        _processCapture = null;
+        _processAnalyzer = null;
+        if (capture is null) return;
+        capture.DataAvailable -= OnProcessData;
+        try { capture.Dispose(); }
+        catch (Exception ex) { Debug.WriteLine(ex.Message); }
+    }
+
+    private void OnProcessData(byte[] buffer)
+    {
+        if (buffer.Length == 0) return;
+        try
+        {
+            Interlocked.Exchange(ref _processLastPacketTicks, Stopwatch.GetTimestamp());
+            SpectrumAnalyzer? analyzer = _processAnalyzer;
+            if (analyzer is null) return;
+            if (!analyzer.Process(buffer.AsSpan())) return;
+            lock (_processSnapshotLock)
+            {
+                analyzer.Levels.CopyTo(_processLevels);
+                _processRawBass = analyzer.RawBass;
+                _processHasSignal = false;
+                foreach (float level in _processLevels)
+                    if (level > .001f) { _processHasSignal = true; break; }
+                _processLastFrameTicks = Stopwatch.GetTimestamp();
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Process spectrum data: {ex.Message}");
+        }
+    }
+
+    private CaptureSignalState UpdateProcessSignalState(long now)
+    {
+        lock (_processSnapshotLock)
+        {
+            _processSignalState = _processLastFrameTicks == 0
+                ? (_processLastPacketTicks == 0 ? CaptureSignalState.NoPackets : CaptureSignalState.WarmingUp)
+                : Stopwatch.GetElapsedTime(_processLastFrameTicks, now).TotalSeconds > StaleSeconds
+                    ? CaptureSignalState.Stale
+                    : _processHasSignal ? CaptureSignalState.Signal : CaptureSignalState.Silence;
+        }
+        return _processSignalState;
+    }
+
+    private string GetProcessStatus(long now)
+    {
+        if (_processCapture == null)
+            return _processError is null
+                ? "Источник недоступен. Ожидаем запуск приложения…"
+                : $"Источник недоступен. {_processError} Повторяем…";
+        bool recent = _processLastPacketTicks != 0 &&
+            Stopwatch.GetElapsedTime(_processLastPacketTicks, now).TotalSeconds < 1;
+        if (_processSignalState == CaptureSignalState.Signal || recent)
+            return _processBrowser ? "Звук всего браузера" : $"Источник: {_processLabel}";
+        return _processSignalState switch
+        {
+            CaptureSignalState.NoPackets or CaptureSignalState.WarmingUp => "Ожидаем звук…",
+            _ => "На выходе сейчас тишина."
+        };
     }
 
     private static bool TargetSilenced(CaptureRequest request, string? targetId,
@@ -302,15 +510,35 @@ public sealed class SpectrumService : IDisposable
             if (view?.Generation == request.Generation)
             {
                 StatusText = view.Status;
-                if (!ReferenceEquals(_displaySession, view.Session))
+                if (request.ProcessAumid != null)
                 {
-                    _displaySession = view.Session;
-                    _resetDisplay = true;
+                    if (_displaySession != null)
+                    {
+                        _displaySession = null;
+                        _resetDisplay = true;
+                    }
+                    lock (_processSnapshotLock)
+                    {
+                        if (_processLastFrameTicks != 0 &&
+                            Stopwatch.GetElapsedTime(_processLastFrameTicks, now).TotalSeconds <= StaleSeconds)
+                        {
+                            _processLevels.AsSpan().CopyTo(fresh);
+                            _rawBass = _processRawBass;
+                        }
+                    }
                 }
-                if (!TargetSilenced(request, view.TargetId, view.Endpoints))
-                    view.Session?.TryCopySnapshot(fresh, now, out _rawBass);
                 else
-                    StatusText = "Выход звука отключён.";
+                {
+                    if (!ReferenceEquals(_displaySession, view.Session))
+                    {
+                        _displaySession = view.Session;
+                        _resetDisplay = true;
+                    }
+                    if (!TargetSilenced(request, view.TargetId, view.Endpoints))
+                        view.Session?.TryCopySnapshot(fresh, now, out _rawBass);
+                    else
+                        StatusText = "Выход звука отключён.";
+                }
             }
             else
             {
@@ -372,6 +600,8 @@ public sealed class SpectrumService : IDisposable
         result.AppendLine($"Default available: {_output.IsAvailable}; mute: {_output.IsMuted}; volume: {_output.Volume.ToString("F3", CultureInfo.InvariantCulture)}");
         result.AppendLine($"Capture target: {view?.TargetId ?? "-"}; attempt: {view?.OpenAttempts ?? 0}; mode: {CaptureSession.FormatModeName(view?.FormatIndex ?? 0)}");
         result.AppendLine($"Analysis state: {view?.SignalState ?? CaptureSignalState.NoPackets}; last error: {view?.LastError ?? "-"}");
+        if (request.ProcessAumid != null)
+            result.AppendLine($"Process mode: AUMID {request.ProcessAumid}; target: {_processLabel ?? "-"}; PID: {_processPid}; attempts: {_processOpenAttempts}; packets: {_processCapture?.PacketsRead ?? 0}; silent: {_processCapture?.SilentPackets ?? 0}; bytes: {_processCapture?.BytesRead ?? 0}; error: {_processError ?? "-"}");
         view?.Session?.AppendDiagnostics(result, now);
         result.AppendLine($"Endpoint scan error: {view?.ScanError ?? "-"}");
         foreach (var endpoint in view?.Endpoints ?? Array.Empty<SpectrumEndpointReading>())
@@ -398,6 +628,21 @@ public sealed class SpectrumService : IDisposable
     private void ResetCapture()
     {
         ReleaseSession();
+        ReleaseProcessCapture();
+        _processAumidActive = null;
+        _processLastPacketTicks = 0;
+        _processLastFrameTicks = 0;
+        _processHasSignal = false;
+        _processRawBass = 0;
+        _processSignalState = CaptureSignalState.NoPackets;
+        lock (_processSnapshotLock) Array.Clear(_processLevels);
+        _processLabel = null;
+        _processBrowser = false;
+        _processPid = 0;
+        _processLastRetry = 0;
+        _processLastAliveCheck = 0;
+        _processOpenAttempts = 0;
+        _processError = null;
         _lastPoll = 0;
         _lastSignal = 0;
         _lastRetry = 0;

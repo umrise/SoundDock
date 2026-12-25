@@ -31,6 +31,8 @@ public sealed class MediaService : IDisposable
     public string? CurrentSessionId { get; private set; }
     public long MediaVersion { get; private set; }
     public bool HasSession => _session != null;
+    /// <summary>AUMID выбранной медиасессии (или текущей playing) — для привязки per-process захвата спектра.</summary>
+    public string? CurrentSourceAppUserModelId => _session?.SourceAppUserModelId;
     public string? Title => _properties?.Title;
     public string? Artist => _properties?.Artist;
     public bool IsPlaying => _playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;

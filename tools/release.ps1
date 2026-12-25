@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$Token = $env:SOUNDDOCK_GITHUB_TOKEN,
-    [string]$Repo = "xaomi5p-bit/SoundDock"
+    [string]$Repo = "umrise/SoundDock"
 )
 $ErrorActionPreference = "Stop"
 
@@ -15,8 +15,8 @@ if (-not $Token) {
 if (-not $Token) { throw "Нет токена: -Token, переменная SOUNDDOCK_GITHUB_TOKEN или tools\github_token.txt" }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Формат -Version: X.Y.Z" }
 
-$appDir = Split-Path $PSScriptRoot -Parent      # ...\Qwen-Test\SoundDock
-$repoRoot = Split-Path $appDir -Parent          # ...\Qwen-Test (git-репозиторий)
+$appDir = Split-Path $PSScriptRoot -Parent      # каталог приложения
+$repoRoot = Split-Path $appDir -Parent          # корень git-репозитория
 $project = Join-Path $appDir "SoundDock.csproj"
 $outDir = Join-Path $repoRoot "SoundDock\obj\release"
 
@@ -68,7 +68,7 @@ try {
     Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$Repo" | Out-Null
 } catch {
     Invoke-RestMethod -Method Post -Headers $headers -Uri "https://api.github.com/user/repos" -Body (
-        [ordered]@{ name = $Repo.Split('/')[1]; private = $false; description = "SoundDock — трее-микшер для Windows" } |
+        [ordered]@{ name = $Repo.Split('/')[1]; private = $false; description = "SoundDock — виджет звука для Windows" } |
         ConvertTo-Json) | Out-Null
 }
 
@@ -91,4 +91,4 @@ foreach ($asset in @(
 
 Write-Host "Готово: https://github.com/$Repo/releases/tag/v$Version"
 Write-Host "Манифест: https://github.com/$Repo/releases/latest/download/update.json"
-Write-Host "Манифест (Pages): https://xaomi5p-bit.github.io/SoundDock/update.json"
+Write-Host "Манифест (Pages): https://umrise.github.io/SoundDock/update.json"

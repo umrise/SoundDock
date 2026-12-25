@@ -1,6 +1,6 @@
 {
-  "version": "1.2.6",
-  "url": "https://github.com/xaomi5p-bit/SoundDock/releases/download/v1.2.6/SoundDock-1.2.6-win-x64.zip",
-  "sha256": "43b8b3f0ef0c2cdfb386fb7a74703a6db8c4716346aff2ea2417075db77e24bb",
-  "size": 76981283
+    "version":  "1.2.7",
+    "url":  "https://github.com/umrise/SoundDock/releases/download/v1.2.7/SoundDock-1.2.7-win-x64.zip",
+    "sha256":  "2946b94ac9843888fd4664517339d0381a3dd921dae5d58bce81bda79cb3fb3c",
+    "size":  76993256
 }

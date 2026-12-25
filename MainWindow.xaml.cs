@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _mediaTimer;
     private readonly DispatcherTimer _seekTimer;
     private readonly SpectrumService _spectrumService;
+    private bool _spectrumSystemWide;
     private readonly DispatcherTimer _spectrumTimer;
     private readonly DispatcherTimer _updateTimer;
     private readonly CancellationTokenSource _updateCancellation = new();
@@ -397,11 +398,15 @@ public partial class MainWindow : Window
 
         UpdateUi(() =>
         {
-            var items = new List<SelectionItem> { new("", "Автоматически") };
+            var items = new List<SelectionItem> { new("", "Автоматически"), new("__system__", "Весь системный звук") };
             items.AddRange(_media.Sessions.Select(s => new SelectionItem(s.Id, s.Name)));
-            string? preference = _media.SelectedSessionId;
+            string? preference = _media.SelectedSessionId ?? (_spectrumSystemWide ? "__system__" : null);
             SetComboSelection(MediaSessionCombo, items, preference ?? "");
         });
+
+        // Автоматический режим: спектр привязан к приложению текущей медиасессии.
+        if (!_spectrumSystemWide)
+            _spectrumService.ProcessAumid = _media.CurrentSourceAppUserModelId;
         UpdateMediaPosition();
     }
 
@@ -409,7 +414,19 @@ public partial class MainWindow : Window
     {
         if (Updating || MediaSessionCombo.SelectedItem is not SelectionItem item) return;
         CancelPendingSeek();
+        if (item.Id == "__system__")
+        {
+            // Весь системный звук: спектр уходит с медиасессии на эндпойнт.
+            _spectrumSystemWide = true;
+            _spectrumService.ProcessAumid = null;
+            _media.SelectSession(null);
+            return;
+        }
+        _spectrumSystemWide = false;
         _media.SelectSession(NullIfEmpty(item.Id));
+        // Идентификаторы с суффиксом "#N" — различение дубликатов одного AUMID.
+        int hash = item.Id.LastIndexOf('#');
+        _spectrumService.ProcessAumid = item.Id.Length == 0 ? null : hash > 0 ? item.Id[..hash] : item.Id;
     }
 
     private void UpdateMediaPosition()
