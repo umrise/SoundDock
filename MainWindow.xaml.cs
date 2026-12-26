@@ -102,12 +102,9 @@ public partial class MainWindow : Window
         Topmost = _settings.Topmost;
         TopmostCheck.IsChecked = Topmost;
         AutoStartCheck.IsChecked = ReadAutoStart();
-        UpdateUrlBox.Text = _settings.UpdateManifestUrl ?? "";
         var version = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version
             ?? System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
         VersionText.Text = version is null ? "SoundDock" : $"SoundDock {version.Major}.{version.Minor}.{version.Build}";
-        UpdateStatus.Text = string.IsNullOrWhiteSpace(_settings.UpdateManifestUrl)
-            ? "Ожидание проверки (по умолчанию: GitHub)" : "Ожидание проверки";
         _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
         _updateTimer.Tick += async (_, _) => await CheckUpdatesAsync();
         Loaded += async (_, _) =>
@@ -801,31 +798,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ShowUpdates_Click(object sender, RoutedEventArgs e)
+    private async void CheckUpdatesMenu_Click(object sender, RoutedEventArgs e)
     {
-        if (!_expanded) SetExpanded(true, animate: true, save: true);
-        UpdateInstallButton.BringIntoView();
-    }
-
-    private async void UpdateCheck_Click(object sender, RoutedEventArgs e)
-    {
-        if (_updateBusy) return;
-        string url = UpdateUrlBox.Text.Trim();
-        if (url.Length > 0 && (!Uri.TryCreate(url, UriKind.Absolute, out var address)
-            || address.Scheme != Uri.UriSchemeHttps))
-        {
-            SetUpdateStatus("Требуется HTTPS-адрес");
-            return;
-        }
-        _settings.UpdateManifestUrl = NullIfEmpty(url);
-        SettingsService.Save(_settings);
         await CheckUpdatesAsync();
-    }
-
-    private void SetUpdateStatus(string text)
-    {
-        UpdateStatus.Text = text;
-        UpdateStatus.ToolTip = text;
     }
 
     private async Task CheckUpdatesAsync()
@@ -833,30 +808,30 @@ public partial class MainWindow : Window
         if (_updateBusy || _disposed) return;
         _availableUpdate = null;
         HeaderUpdateLink.Visibility = Visibility.Collapsed;
-        UpdateInstallButton.Visibility = Visibility.Collapsed;
         string manifestUrl = string.IsNullOrWhiteSpace(_settings.UpdateManifestUrl)
             ? UpdateService.DefaultManifestUrl : _settings.UpdateManifestUrl;
+        System.Diagnostics.Trace.WriteLine($"[update] check start url={manifestUrl}");
         _updateBusy = true;
-        UpdateCheckButton.IsEnabled = false;
-        SetUpdateStatus("Проверка обновлений…");
         try
         {
             _availableUpdate = await UpdateService.CheckAsync(manifestUrl, _updateCancellation.Token);
+            System.Diagnostics.Trace.WriteLine($"[update] check result={_availableUpdate?.Version.ToString() ?? "нет обновления"}");
             if (_disposed) return;
-            SetUpdateStatus(_availableUpdate is null ? "Установлена последняя версия"
-                : $"Доступна версия {_availableUpdate.Version}");
-            UpdateInstallButton.Visibility = _availableUpdate is null ? Visibility.Collapsed : Visibility.Visible;
-            if (_availableUpdate is not null) UpdateInstallButton.Content = $"Обновить {_availableUpdate.Version}";
-            HeaderUpdateLink.Visibility = UpdateInstallButton.Visibility;
+            if (_availableUpdate is not null)
+            {
+                HeaderUpdateLink.Content = $"Обновление {_availableUpdate.Version}";
+                HeaderUpdateLink.ToolTip = $"Доступна версия {_availableUpdate.Version} — нажмите для установки";
+                HeaderUpdateLink.Visibility = Visibility.Visible;
+            }
         }
         catch (Exception ex)
         {
-            if (!_disposed) SetUpdateStatus($"Проверка не удалась: {ex.Message}");
+            System.Diagnostics.Trace.WriteLine($"[update] check FAIL: {ex}");
+            if (!_disposed) HeaderUpdateLink.ToolTip = $"Проверка не удалась: {ex.Message}";
         }
         finally
         {
             _updateBusy = false;
-            if (!_disposed) UpdateCheckButton.IsEnabled = true;
         }
     }
 
@@ -864,9 +839,8 @@ public partial class MainWindow : Window
     {
         if (_updateBusy || _availableUpdate is null || _disposed) return;
         _updateBusy = true;
-        UpdateCheckButton.IsEnabled = false;
-        UpdateInstallButton.Visibility = Visibility.Collapsed;
-        SetUpdateStatus("Скачивание и проверка обновления…");
+        System.Diagnostics.Trace.WriteLine($"[update] install start {_availableUpdate.Version} url={_availableUpdate.DownloadUrl}");
+        HeaderUpdateLink.Visibility = Visibility.Collapsed;
         ShowUpdateHud(true);
         var progress = new Progress<UpdateProgress>(OnUpdateProgress);
         try
@@ -878,17 +852,17 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            System.Diagnostics.Trace.WriteLine($"[update] install FAIL: {ex}");
             if (!_disposed)
             {
-                SetUpdateStatus($"Обновление не установлено: {ex.Message}");
-                UpdateInstallButton.Visibility = Visibility.Visible;
+                HeaderUpdateLink.ToolTip = $"Обновление не установлено: {ex.Message}";
+                HeaderUpdateLink.Visibility = Visibility.Visible;
             }
         }
         finally
         {
             ShowUpdateHud(false);
             _updateBusy = false;
-            if (!_disposed) UpdateCheckButton.IsEnabled = true;
         }
     }
 
