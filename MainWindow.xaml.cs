@@ -381,7 +381,7 @@ public partial class MainWindow : Window
 
     private void UpdateMediaUi()
     {
-        if ((_seekPending || _seekDragging || _seeking) && !SeekTargetStillCurrent()) CancelPendingSeek();
+        if ((_seekPending || _seekDragging || _seeking) && !SeekTargetStillCurrent()) CancelPendingSeek("update-ui");
         bool available = _media.HasSession;
         TitleText.Text = available ? (_media.Title is { Length: > 0 } title ? title : "Без названия")
                                    : "Нет активного плеера";
@@ -413,7 +413,7 @@ public partial class MainWindow : Window
     private void MediaSessionCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (Updating || MediaSessionCombo.SelectedItem is not SelectionItem item) return;
-        CancelPendingSeek();
+        CancelPendingSeek("combo-change");
         if (item.Id == "__system__")
         {
             // Весь системный звук: спектр уходит с медиасессии на эндпойнт.
@@ -443,7 +443,7 @@ public partial class MainWindow : Window
         }
         TimelineRow.Visibility = Visibility.Visible;
         if ((_seekPending || _seekDragging || _seeking) && !SeekTargetStillCurrent())
-            CancelPendingSeek();
+            CancelPendingSeek("position-stale");
 
         UpdateUi(() =>
         {
@@ -486,7 +486,7 @@ public partial class MainWindow : Window
         if (Updating || !_media.CanSeek || _seekGestureInvalidated) return;
         if (_seekDragging && !SeekTargetStillCurrent())
         {
-            CancelPendingSeek();
+            CancelPendingSeek("drag-stale");
             return;
         }
         if (!_seekPending && !_seeking)
@@ -503,6 +503,7 @@ public partial class MainWindow : Window
     private void SeekSlider_DragStarted(object sender, RoutedEventArgs e)
     {
         if (Updating || !_media.CanSeek) return;
+        Trace.WriteLine($"[GESTURE] drag-start value={SeekSlider.Value:F2} ver={_media.MediaVersion} sess={_media.CurrentSessionId}");
         _seekGestureInvalidated = false;
         _seekDragging = true;
         _seekTimer.Stop();
@@ -512,6 +513,7 @@ public partial class MainWindow : Window
 
     private void SeekSlider_Dragged(object sender, RoutedEventArgs e)
     {
+        Trace.WriteLine($"[GESTURE] drag-complete value={SeekSlider.Value:F2} invalidated={_seekGestureInvalidated} pending={_seekPending}");
         _seekDragging = false;
         if (_seekGestureInvalidated)
         {
@@ -526,8 +528,10 @@ public partial class MainWindow : Window
     private bool SeekTargetStillCurrent() =>
         _seekSessionId == _media.CurrentSessionId && _seekMediaVersion == _media.MediaVersion;
 
-    private void CancelPendingSeek()
+    private void CancelPendingSeek(string reason = "")
     {
+        Trace.WriteLine($"[GESTURE] cancel reason={reason} pending={_seekPending} dragging={_seekDragging} " +
+                        $"seeking={_seeking} invalidated={_seekGestureInvalidated} slider={SeekSlider.Value:F2}");
         _seekTimer.Stop();
         _seekPending = false;
         if (_seekDragging) _seekGestureInvalidated = true;
@@ -539,11 +543,12 @@ public partial class MainWindow : Window
         if (_seeking || !_seekPending || _seekDragging) return;
         if (!_media.CanSeek || !SeekTargetStillCurrent())
         {
-            CancelPendingSeek();
+            CancelPendingSeek("commit-stale");
             return;
         }
         _seekPending = false;
         _seeking = true;
+        Trace.WriteLine($"[GESTURE] commit value={SeekSlider.Value:F2}");
         try { await _media.Seek(SeekSlider.Value); }
         catch (Exception ex) { Trace.TraceWarning("SoundDock seek: {0}", ex.Message); }
         finally

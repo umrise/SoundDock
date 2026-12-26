@@ -23,6 +23,13 @@ public sealed class MediaService : IDisposable
     private bool _disposed;
     private long _metadataRequest;
 
+    // Повторные попытки seek: некоторые плееры применяют позицию с задержкой
+    // (Яндекс.Музыка — до ~2 секунд), поэтому успех TryChangePlaybackPositionAsync
+    // проверяется по фактической позиции таймлайна.
+    private const int SeekRetries = 4;
+    private const int SeekRetryDelayMs = 250;
+    private const double SeekToleranceSec = 0.6;
+
     public event Action? StateChanged;
     public event Action<IRandomAccessStreamReference?>? ThumbnailChanged;
 
@@ -193,6 +200,7 @@ public sealed class MediaService : IDisposable
         _session = session;
         CurrentSessionId = id;
         MediaVersion++;
+        Trace.WriteLine($"[MEDIA_VER] ++ reason=SwitchSession id={id} ver={MediaVersion}");
         _metadataRequest++;
         _properties = null;
         _playback = null;
@@ -230,7 +238,9 @@ public sealed class MediaService : IDisposable
         => Post(() =>
         {
             if (!Equals(_session, sender)) return;
-            MediaVersion++;
+            // Медиаданные могут обновляться без смены трека (Яндекс.Музыка шлёт их периодически).
+            // MediaVersion инкрементится только при фактической смене трека — в LoadPropertiesAsync,
+            // иначе обновление метаданных обнуляет жест перетаскивания слайдера.
             RefreshTimeline(reset: true);
             _ = LoadPropertiesAsync(sender, ++_metadataRequest);
             StateChanged?.Invoke();
@@ -291,10 +301,21 @@ public sealed class MediaService : IDisposable
         try { properties = await session.TryGetMediaPropertiesAsync(); }
         catch (Exception ex) { Trace.WriteLine(ex); }
         if (_disposed || request != _metadataRequest || !Equals(_session, session)) return;
+        if (!SameMedia(_properties, properties))
+        {
+            MediaVersion++;
+            Trace.WriteLine($"[MEDIA_VER] ++ reason=TrackChanged ver={MediaVersion}");
+        }
         _properties = properties;
         ThumbnailChanged?.Invoke(properties?.Thumbnail);
         StateChanged?.Invoke();
     }
+
+    private static bool SameMedia(GlobalSystemMediaTransportControlsSessionMediaProperties? a,
+        GlobalSystemMediaTransportControlsSessionMediaProperties? b) =>
+        ReferenceEquals(a, b) ||
+        a != null && b != null &&
+        a.Title == b.Title && a.Artist == b.Artist && a.AlbumTitle == b.AlbumTitle;
 
     public Task PlayPauseToggle()
     {
@@ -315,14 +336,43 @@ public sealed class MediaService : IDisposable
     public async Task Seek(double seconds)
     {
         if (!CanSeek || !double.IsFinite(seconds) || _session is not { } session ||
-            MinSeekTime is not { } min || MaxSeekTime is not { } max) return;
+            MinSeekTime is not { } min || MaxSeekTime is not { } max)
+        {
+            Trace.WriteLine($"[SEEK] skip seconds={seconds:F2} canSeek={CanSeek} finite={double.IsFinite(seconds)} " +
+                            $"session={_session != null} min={MinSeekTime?.TotalSeconds.ToString("F2") ?? "null"} " +
+                            $"max={MaxSeekTime?.TotalSeconds.ToString("F2") ?? "null"}");
+            return;
+        }
 
         var target = TimeSpan.FromSeconds(Math.Clamp(seconds, min.TotalSeconds, max.TotalSeconds));
+        // Яндекс.Музыка игнорирует seek с ticks < 1 мс (позиция усечение до миллисекунд),
+        // поэтому seek в самое начало выполняем как 1 мс — для пользователя это 0:00.
+        var ticks = target.Ticks == 0 ? 10_000 : target.Ticks;
         var version = MediaVersion;
+        Trace.WriteLine($"[SEEK] min={min.TotalSeconds:F2} max={max.TotalSeconds:F2} seconds={seconds:F2} " +
+                        $"target={target.TotalSeconds:F2} ticks={ticks} ver={version} session={_session.SourceAppUserModelId}");
         try
         {
-            if (await session.TryChangePlaybackPositionAsync(target.Ticks) &&
-                !_disposed && Equals(_session, session) && version == MediaVersion)
+            for (var attempt = 0; ; attempt++)
+            {
+                bool ok = await session.TryChangePlaybackPositionAsync(ticks);
+                var after = session.GetTimelineProperties();
+                Trace.WriteLine($"[SEEK] attempt={attempt} result={ok} ver_before={version} ver_after={MediaVersion} " +
+                                $"pos_after={after.Position.TotalSeconds:F2}");
+                if (!ok || MediaVersion != version) return;
+
+                // Успех подтверждаем только когда таймлайн реально сдвинулся к цели:
+                // иначе плеер проигнорировал seek и UI откатит слайдер старой позицией.
+                var snapped = Math.Clamp(ticks / (double)TimeSpan.TicksPerSecond,
+                    min.TotalSeconds, max.TotalSeconds);
+                bool synced = after.MinSeekTime.TotalSeconds <= snapped &&
+                              snapped <= after.MaxSeekTime.TotalSeconds &&
+                              Math.Abs(after.Position.TotalSeconds - snapped) < SeekToleranceSec;
+                if (synced || attempt >= SeekRetries) break;
+                await Task.Delay(SeekRetryDelayMs);
+            }
+
+            if (!_disposed && Equals(_session, session) && version == MediaVersion)
             {
                 SetAnchor(target);
                 StateChanged?.Invoke();
