@@ -89,6 +89,12 @@ foreach ($asset in @(
     if ($out -notmatch "201$") { throw "Не загружен ассет $($asset.name) (HTTP $out)" }
 }
 
+# 7. Копия готового релиза в локальный каталог releases.
+$releaseDir = "A:\SoundDockRelease"
+New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+Copy-Item $zipPath $releaseDir -Force
+Copy-Item $manifestPath $releaseDir -Force
+
 Write-Host "Готово: https://github.com/$Repo/releases/tag/v$Version"
 Write-Host "Манифест: https://github.com/$Repo/releases/latest/download/update.json"
 Write-Host "Манифест (Pages): https://umrise.github.io/SoundDock/update.json"
