@@ -25,9 +25,11 @@ public sealed class MediaService : IDisposable
 
     // Повторные попытки seek: некоторые плееры применяют позицию с задержкой
     // (Яндекс.Музыка — до ~2 секунд), поэтому успех TryChangePlaybackPositionAsync
-    // проверяется по фактической позиции таймлайна.
-    private const int SeekRetries = 4;
-    private const int SeekRetryDelayMs = 250;
+    // проверяется по фактической позиции таймлайна. Повторный seek отправляем
+    // не раньше чем через 2 с: более ранний повтор просто flush-ит буфер
+    // плеера и вызывает заикание звука.
+    private const int SeekRetries = 2;
+    private const int SeekRetryDelayMs = 2000;
     private const double SeekToleranceSec = 0.6;
 
     public event Action? StateChanged;

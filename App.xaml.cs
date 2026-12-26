@@ -53,6 +53,11 @@ public partial class App : System.Windows.Application
         }
 
         base.OnStartup(e);
+
+        var logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "SoundDock-trace.log");
+        System.Diagnostics.Trace.Listeners.Add(new System.Diagnostics.TextWriterTraceListener(logPath) { Name = "File" });
+        System.Diagnostics.Trace.AutoFlush = true;
+
         Services.UpdateService.CleanupCompleted();
         _main = new MainWindow();
         MainWindow = _main;
