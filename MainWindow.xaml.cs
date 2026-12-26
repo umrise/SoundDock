@@ -49,6 +49,7 @@ public partial class MainWindow : Window
     private long _seekMediaVersion;
     private string? _seekSessionId;
     private int _coverVersion;
+    private byte[]? _lastCoverBytes;
     private int _audioRefreshQueued;
     private int _devicesRefreshQueued;
     private int _mediaRefreshQueued;
@@ -580,6 +581,10 @@ public partial class MainWindow : Window
             using var input = stream.AsStreamForRead();
             using var memory = new MemoryStream();
             await input.CopyToAsync(memory);
+            var bytes = memory.ToArray();
+            // Идентичные байты обложки — не декодируем и не перезапускаем fade.
+            if (_lastCoverBytes != null && _lastCoverBytes.AsSpan().SequenceEqual(bytes)) return;
+            _lastCoverBytes = bytes;
             memory.Position = 0;
             var bitmap = new BitmapImage();
             bitmap.BeginInit();
@@ -609,6 +614,7 @@ public partial class MainWindow : Window
 
     private void ResetCover()
     {
+        _lastCoverBytes = null;
         CoverImage.BeginAnimation(OpacityProperty, null);
         CoverImage.Source = null;
         CoverImage.Visibility = Visibility.Collapsed;

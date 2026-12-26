@@ -301,13 +301,17 @@ public sealed class MediaService : IDisposable
         try { properties = await session.TryGetMediaPropertiesAsync(); }
         catch (Exception ex) { Trace.WriteLine(ex); }
         if (_disposed || request != _metadataRequest || !Equals(_session, session)) return;
-        if (!SameMedia(_properties, properties))
+        bool trackChanged = !SameMedia(_properties, properties);
+        bool thumbnailArrived = _properties?.Thumbnail == null && properties?.Thumbnail != null;
+        _properties = properties;
+        if (trackChanged)
         {
             MediaVersion++;
             Trace.WriteLine($"[MEDIA_VER] ++ reason=TrackChanged ver={MediaVersion}");
         }
-        _properties = properties;
-        ThumbnailChanged?.Invoke(properties?.Thumbnail);
+        // Яндекс штормит MediaPropertiesChanged без смены трека: при идентичных метаданных
+        // обложку не перезагружаем, иначе картинка мигает, а UI-поток захлёбывается декодом.
+        if (trackChanged || thumbnailArrived) ThumbnailChanged?.Invoke(properties?.Thumbnail);
         StateChanged?.Invoke();
     }
 
