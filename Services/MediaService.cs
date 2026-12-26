@@ -23,13 +23,15 @@ public sealed class MediaService : IDisposable
     private bool _disposed;
     private long _metadataRequest;
 
-    // Повторные попытки seek: некоторые плееры применяют позицию с задержкой
-    // (Яндекс.Музыка — до ~2 секунд), поэтому успех TryChangePlaybackPositionAsync
-    // проверяется по фактической позиции таймлайна. Повторный seek отправляем
-    // не раньше чем через 2 с: более ранний повтор просто flush-ит буфер
-    // плеера и вызывает заикание звука.
+    // Успех TryChangePlaybackPositionAsync проверяется по фактической позиции
+    // таймлайна. Позиция в SMTC-кэше обновляется с задержкой (мгновенные
+    // плееры — сразу, Яндекс.Музыка — до ~2 с), поэтому верификация опрашивает
+    // таймлайн в окне, а не один раз сразу после отправки. Повторный seek —
+    // только если позиция так и не сдвинулась: преждевременный повтор
+    // flush-ит буфер плеера и вызывает заикание звука.
     private const int SeekRetries = 2;
-    private const int SeekRetryDelayMs = 2000;
+    private const int SeekVerifyDelayMs = 300;
+    private const int SeekVerifyWindowMs = 2000;
     private const double SeekToleranceSec = 0.6;
 
     public event Action? StateChanged;
@@ -339,6 +341,22 @@ public sealed class MediaService : IDisposable
     public Task Prev() => CanPrev && _session is { } session
         ? RunCommand(session, async () => await session.TrySkipPreviousAsync()) : Task.CompletedTask;
 
+    // Живая перемотка во время перетаскивания слайдера: быстрый seek без
+    // верификации и якоря — звук «скребётся» за слайдером, плеер flush-ит
+    // буфер на каждый вызов.
+    public async Task SeekScrub(double seconds)
+    {
+        if (!CanSeek || !double.IsFinite(seconds) || _session is not { } session ||
+            MinSeekTime is not { } min || MaxSeekTime is not { } max) return;
+        try
+        {
+            var target = TimeSpan.FromSeconds(Math.Clamp(seconds, min.TotalSeconds, max.TotalSeconds));
+            var ticks = target.Ticks == 0 ? 10_000 : target.Ticks;
+            await session.TryChangePlaybackPositionAsync(ticks);
+        }
+        catch (Exception ex) { Trace.WriteLine(ex); }
+    }
+
     public async Task Seek(double seconds)
     {
         if (!CanSeek || !double.IsFinite(seconds) || _session is not { } session ||
@@ -362,20 +380,16 @@ public sealed class MediaService : IDisposable
             for (var attempt = 0; ; attempt++)
             {
                 bool ok = await session.TryChangePlaybackPositionAsync(ticks);
-                var after = session.GetTimelineProperties();
-                Trace.WriteLine($"[SEEK] attempt={attempt} result={ok} ver_before={version} ver_after={MediaVersion} " +
-                                $"pos_after={after.Position.TotalSeconds:F2}");
+                Trace.WriteLine($"[SEEK] attempt={attempt} result={ok} ver={version}->{MediaVersion}");
                 if (!ok || MediaVersion != version) return;
 
-                // Успех подтверждаем только когда таймлайн реально сдвинулся к цели:
-                // иначе плеер проигнорировал seek и UI откатит слайдер старой позицией.
-                var snapped = Math.Clamp(ticks / (double)TimeSpan.TicksPerSecond,
-                    min.TotalSeconds, max.TotalSeconds);
-                bool synced = after.MinSeekTime.TotalSeconds <= snapped &&
-                              snapped <= after.MaxSeekTime.TotalSeconds &&
-                              Math.Abs(after.Position.TotalSeconds - snapped) < SeekToleranceSec;
-                if (synced || attempt >= SeekRetries) break;
-                await Task.Delay(SeekRetryDelayMs);
+                // Успех подтверждаем только когда таймлайн реально сдвинулся к цели.
+                // Позиция в SMTC-кэше обновляется с задержкой, поэтому опрашиваем
+                // её в течение окна верификации: мгновенные плееры подтверждают
+                // сразу, медленные (Яндекс — до ~2 с) — в окне. Повторный seek
+                // отправляем только если позиция так и не сдвинулась.
+                if (await WaitSeekAppliedAsync(session, ticks, min, max, version)) break;
+                if (attempt >= SeekRetries - 1) break;
             }
 
             if (!_disposed && Equals(_session, session) && version == MediaVersion)
@@ -385,6 +399,29 @@ public sealed class MediaService : IDisposable
             }
         }
         catch (Exception ex) { Trace.WriteLine(ex); }
+    }
+
+    // Опрашивает таймлайн в течение SeekVerifyWindowMs: true, когда позиция
+    // сдвинулась к целевой (в пределах SeekToleranceSec).
+    private async Task<bool> WaitSeekAppliedAsync(
+        GlobalSystemMediaTransportControlsSession session, long ticks, TimeSpan min, TimeSpan max, long version)
+    {
+        var snapped = Math.Clamp(ticks / (double)TimeSpan.TicksPerSecond, min.TotalSeconds, max.TotalSeconds);
+        var deadline = DateTime.UtcNow.AddMilliseconds(SeekVerifyWindowMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(SeekVerifyDelayMs);
+            if (MediaVersion != version) return true; // трек сменился — цель moot
+            var after = session.GetTimelineProperties();
+            if (after.MinSeekTime.TotalSeconds <= snapped && snapped <= after.MaxSeekTime.TotalSeconds &&
+                Math.Abs(after.Position.TotalSeconds - snapped) < SeekToleranceSec)
+            {
+                Trace.WriteLine($"[SEEK] applied pos={after.Position.TotalSeconds:F2} target={snapped:F2}");
+                return true;
+            }
+        }
+        Trace.WriteLine($"[SEEK] not_applied target={snapped:F2} last_pos={session.GetTimelineProperties().Position.TotalSeconds:F2}");
+        return false;
     }
 
     private async Task RunCommand(GlobalSystemMediaTransportControlsSession session, Func<Task<bool>> command)

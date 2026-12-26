@@ -24,6 +24,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _micTimer;
     private readonly DispatcherTimer _mediaTimer;
     private readonly DispatcherTimer _seekTimer;
+    private readonly DispatcherTimer _scrubTimer;
     private readonly SpectrumService _spectrumService;
     private bool _spectrumSystemWide;
     private readonly DispatcherTimer _spectrumTimer;
@@ -48,6 +49,7 @@ public partial class MainWindow : Window
     private bool _seeking;
     private long _seekMediaVersion;
     private string? _seekSessionId;
+    private double _scrubLastValue;
     private int _coverVersion;
     private byte[]? _lastCoverBytes;
     private int _audioRefreshQueued;
@@ -73,6 +75,8 @@ public partial class MainWindow : Window
         _mediaTimer.Tick += (_, _) => UpdateMediaPosition();
         _seekTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
         _seekTimer.Tick += async (_, _) => await CommitSeekAsync();
+        _scrubTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+        _scrubTimer.Tick += (_, _) => ScrubTick();
         _spectrumService = new SpectrumService(_output);
         _spectrumTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
         _spectrumTimer.Tick += (_, _) =>
@@ -510,12 +514,16 @@ public partial class MainWindow : Window
         _seekTimer.Stop();
         _seekSessionId = _media.CurrentSessionId;
         _seekMediaVersion = _media.MediaVersion;
+        // Живая перемотка: звук следует за слайдером, пока палец/курсор зажат.
+        _scrubLastValue = SeekSlider.Value;
+        _scrubTimer.Start();
     }
 
     private void SeekSlider_Dragged(object sender, RoutedEventArgs e)
     {
         Trace.WriteLine($"[GESTURE] drag-complete value={SeekSlider.Value:F2} invalidated={_seekGestureInvalidated} pending={_seekPending}");
         _seekDragging = false;
+        _scrubTimer.Stop();
         if (_seekGestureInvalidated)
         {
             _seekGestureInvalidated = false;
@@ -526,6 +534,18 @@ public partial class MainWindow : Window
         if (_seekPending && !_seeking) _seekTimer.Start();
     }
 
+    // Периодический seek во время перетаскивания: плеер flush-ит буфер на
+    // каждый вызов, звук «скребётся» за слайдером. Порог 0.75 с — чтобы не
+    // дёргать плеер на микро-смещениях.
+    private void ScrubTick()
+    {
+        if (!_seekDragging || !SeekTargetStillCurrent()) return;
+        var value = SeekSlider.Value;
+        if (Math.Abs(value - _scrubLastValue) < 0.75) return;
+        _scrubLastValue = value;
+        _ = _media.SeekScrub(value);
+    }
+
     private bool SeekTargetStillCurrent() =>
         _seekSessionId == _media.CurrentSessionId && _seekMediaVersion == _media.MediaVersion;
 
@@ -534,6 +554,7 @@ public partial class MainWindow : Window
         Trace.WriteLine($"[GESTURE] cancel reason={reason} pending={_seekPending} dragging={_seekDragging} " +
                         $"seeking={_seeking} invalidated={_seekGestureInvalidated} slider={SeekSlider.Value:F2}");
         _seekTimer.Stop();
+        _scrubTimer.Stop();
         _seekPending = false;
         if (_seekDragging) _seekGestureInvalidated = true;
     }
