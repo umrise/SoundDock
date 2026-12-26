@@ -342,11 +342,25 @@
             <!-- HUD обновления -->
             <Grid Grid.Row="0" Grid.RowSpan="5" x:Name="HudOverlay" Visibility="Collapsed"
                   Margin="-14,-10,-14,-12" IsHitTestVisible="False">
-                <Border VerticalAlignment="Top" Height="3" Background="{StaticResource Surface2}">
-                    <ProgressBar x:Name="HudProgress" Height="3" BorderThickness="0"
-                                 Background="Transparent" Foreground="{StaticResource Accent}"/>
+                <!-- Трек inset от краёв: не заходит за скругления карточки (r=16) -->
+                <Border x:Name="HudTrack" VerticalAlignment="Top" Margin="10,5,10,0" Height="3"
+                        SizeChanged="HudTrack_SizeChanged"
+                        CornerRadius="1.5" Background="{StaticResource Surface2}">
+                    <Canvas x:Name="HudCanvas" ClipToBounds="True" Background="Transparent">
+                        <Border x:Name="HudFill" Canvas.Top="0" Width="0" Height="3" CornerRadius="1.5"
+                                Background="{StaticResource Accent}"/>
+                        <Border x:Name="HudSweep" Canvas.Top="0" Width="0" Height="3" Visibility="Collapsed">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                    <GradientStop Color="#007C6CF0" Offset="0"/>
+                                    <GradientStop Color="#7C6CF0" Offset="0.5"/>
+                                    <GradientStop Color="#007C6CF0" Offset="1"/>
+                                </LinearGradientBrush>
+                            </Border.Background>
+                        </Border>
+                    </Canvas>
                 </Border>
-                <Border VerticalAlignment="Top" HorizontalAlignment="Center" Margin="0,12,0,0"
+                <Border VerticalAlignment="Top" HorizontalAlignment="Center" Margin="0,14,0,0"
                         Background="#E61B1B22" CornerRadius="8" Padding="8,3">
                     <TextBlock x:Name="HudText" FontSize="10" Foreground="{StaticResource Text}"/>
                 </Border>

@@ -866,15 +866,73 @@ public partial class MainWindow : Window
         }
     }
 
+    private bool _hudIndeterminate;
+    private Storyboard? _hudSweep;
+
     private void ShowUpdateHud(bool visible)
     {
         HudOverlay.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         if (visible)
         {
-            HudProgress.IsIndeterminate = true;
-            HudProgress.Value = 0;
+            _hudIndeterminate = true;
+            HudFill.BeginAnimation(Border.WidthProperty, null);
+            HudFill.Width = 0;
             HudText.Text = "Подготовка обновления…";
+            UpdateHudSweep();
         }
+        else
+        {
+            _hudSweep?.Stop();
+        }
+    }
+
+    // Плавный sweep-градиент для фаз без известного прогресса
+    private void UpdateHudSweep()
+    {
+        _hudSweep?.Stop();
+        double track = HudTrack.ActualWidth;
+        if (!_hudIndeterminate || track <= 0)
+        {
+            HudSweep.Visibility = Visibility.Collapsed;
+            return;
+        }
+        double sweep = Math.Max(60, track * 0.3);
+        HudSweep.Width = sweep;
+        HudSweep.Visibility = Visibility.Visible;
+        Canvas.SetLeft(HudSweep, -sweep);
+        var move = new DoubleAnimation(-sweep, track + sweep, TimeSpan.FromMilliseconds(1500))
+        {
+            RepeatBehavior = RepeatBehavior.Forever
+        };
+        Storyboard.SetTarget(move, HudSweep);
+        Storyboard.SetTargetProperty(move, new PropertyPath("(Canvas.Left)"));
+        _hudSweep = new Storyboard();
+        _hudSweep.Children.Add(move);
+        _hudSweep.Begin(HudCanvas);
+    }
+
+    // Доводка determinate-полосы с плавной анимацией
+    private void SetHudProgress(double percent)
+    {
+        double track = HudTrack.ActualWidth;
+        if (track <= 0) return;
+        if (_hudIndeterminate)
+        {
+            _hudIndeterminate = false;
+            HudSweep.Visibility = Visibility.Collapsed;
+            _hudSweep?.Stop();
+        }
+        double target = track * Math.Clamp(percent / 100.0, 0, 1);
+        var fill = new DoubleAnimation(target, new Duration(TimeSpan.FromMilliseconds(300)))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        HudFill.BeginAnimation(Border.WidthProperty, fill);
+    }
+
+    private void HudTrack_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_hudIndeterminate) UpdateHudSweep();
     }
 
     private void OnUpdateProgress(UpdateProgress progress)
@@ -885,30 +943,34 @@ public partial class MainWindow : Window
             case UpdatePhase.Downloading:
                 long total = progress.Total ?? 0;
                 if (total > 0)
+                    SetHudProgress(Math.Min(100, progress.Received * 100.0 / total));
+                else if (!_hudIndeterminate)
                 {
-                    HudProgress.IsIndeterminate = false;
-                    HudProgress.Maximum = 100;
-                    HudProgress.Value = Math.Min(100, progress.Received * 100.0 / total);
-                }
-                else
-                {
-                    HudProgress.IsIndeterminate = true;
+                    _hudIndeterminate = true;
+                    HudFill.BeginAnimation(Border.WidthProperty, null);
+                    UpdateHudSweep();
                 }
                 HudText.Text = _availableUpdate is null
                     ? $"Загрузка… {FormatBytes(progress.Received)}"
-                    : $"Загрузка {_availableUpdate.Version}… {FormatBytes(progress.Received)} из {FormatBytes(total)}";
+                    : total > 0
+                        ? $"Загрузка {_availableUpdate.Version}… {FormatBytes(progress.Received)} из {FormatBytes(total)}"
+                        : $"Загрузка {_availableUpdate.Version}… {FormatBytes(progress.Received)}";
                 break;
             case UpdatePhase.Verifying:
-                HudProgress.IsIndeterminate = true;
-                HudText.Text = "Проверка архива…";
-                break;
             case UpdatePhase.Extracting:
-                HudProgress.IsIndeterminate = true;
-                HudText.Text = "Распаковка…";
-                break;
             case UpdatePhase.Installing:
-                HudProgress.IsIndeterminate = true;
-                HudText.Text = "Установка и перезапуск…";
+                if (!_hudIndeterminate)
+                {
+                    _hudIndeterminate = true;
+                    HudFill.BeginAnimation(Border.WidthProperty, null);
+                    UpdateHudSweep();
+                }
+                HudText.Text = progress.Phase switch
+                {
+                    UpdatePhase.Verifying => "Проверка архива…",
+                    UpdatePhase.Extracting => "Распаковка…",
+                    _ => "Установка и перезапуск…",
+                };
                 break;
         }
     }
