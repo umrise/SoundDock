@@ -104,7 +104,12 @@ public partial class MainWindow : Window
         AutoStartCheck.IsChecked = ReadAutoStart();
         var version = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version
             ?? System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-        VersionText.Text = version is null ? "SoundDock" : $"SoundDock {version.Major}.{version.Minor}.{version.Build}";
+        // Показываем все 4 части, если есть ревизия (1.2.9.1), иначе 3 (1.2.9).
+        VersionText.Text = version is null
+            ? "SoundDock"
+            : version.Revision > 0
+                ? $"SoundDock {version.Major}.{version.Minor}.{version.Build}.{version.Revision}"
+                : $"SoundDock {version.Major}.{version.Minor}.{version.Build}";
         _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
         _updateTimer.Tick += async (_, _) => await CheckUpdatesAsync();
         Loaded += async (_, _) =>

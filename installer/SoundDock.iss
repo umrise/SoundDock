@@ -3,7 +3,7 @@
 ; Сборка из release.ps1: передаются /DMyAppVersion, /DSourceDir, /DOutputDir.
 #define MyAppName "SoundDock"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.9.1"
+  #define MyAppVersion "1.2.9.2"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\obj\release\publish"
