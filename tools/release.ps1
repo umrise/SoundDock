@@ -53,6 +53,19 @@ $manifestPath = Join-Path $outDir "update.json"
 # Копия манифеста в корне SoundDock — она попадёт в корень публичного репо и отдаваться через GitHub Pages.
 Copy-Item $manifestPath (Join-Path $appDir "update.json") -Force
 
+# 3b. Инсталлятор (Inno Setup): SoundDock-<V>-Setup.exe.
+$isccCandidates = @(
+    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+    "C:\Program Files\Inno Setup 6\ISCC.exe",
+    (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+)
+$iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+$setupPath = Join-Path $outDir "SoundDock-$Version-Setup.exe"
+if (-not $iscc) { throw "Inno Setup не найден (ISCC.exe): установите winget install JRSoftware.InnoSetup" }
+& $iscc "/DMyAppVersion=$Version" "/DSourceDir=$publishDir" "/DOutputDir=$outDir" `
+    (Join-Path $appDir "installer\SoundDock.iss") | Out-Null
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $setupPath)) { throw "ISCC не собрал инсталлятор" }
+
 # 4. Git: коммит состояния SoundDock, subtree split, push в публичный репо.
 if (git -C $repoRoot status --porcelain -- SoundDock) {
     git -C $repoRoot add SoundDock
@@ -78,7 +91,8 @@ if ($LASTEXITCODE -ne 0) { throw "git push завершился с ошибко�
 $release = Invoke-RestMethod -Method Post -Headers $headers -Uri "https://api.github.com/repos/$Repo/releases" -Body (
     [ordered]@{ tag_name = "v$Version"; name = "SoundDock $Version"; target_commitish = $split } | ConvertTo-Json)
 foreach ($asset in @(
-    @{ path = $zipPath;     name = $zipName;    type = "application/zip" },
+    @{ path = $setupPath;  name = "SoundDock-$Version-Setup.exe"; type = "application/octet-stream" },
+    @{ path = $zipPath;    name = $zipName;    type = "application/zip" },
     @{ path = $manifestPath; name = "update.json"; type = "application/json" }
 )) {
     # Загрузка через curl.exe на uploads.github.com: Invoke-RestMethod с бинарным телом даёт 404.
@@ -94,6 +108,7 @@ $releaseDir = "A:\SoundDockRelease"
 New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 Copy-Item $zipPath $releaseDir -Force
 Copy-Item $manifestPath $releaseDir -Force
+Copy-Item $setupPath $releaseDir -Force
 
 Write-Host "Готово: https://github.com/$Repo/releases/tag/v$Version"
 Write-Host "Манифест: https://github.com/$Repo/releases/latest/download/update.json"
