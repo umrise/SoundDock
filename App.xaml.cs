@@ -104,6 +104,14 @@ public partial class App : System.Windows.Application
 
     private static System.Drawing.Icon MakeTrayIcon()
     {
+        // Приоритет — иконка, вшитая в exe (SoundDock.ico через ApplicationIcon).
+        try
+        {
+            string exePath = Environment.ProcessPath ?? System.Reflection.Assembly.GetExecutingAssembly().Location;
+            using var extracted = System.Drawing.Icon.ExtractAssociatedIcon(exePath);
+            if (extracted != null) return (System.Drawing.Icon)extracted.Clone();
+        }
+        catch { /* нет вшитой иконки — рисуем запасной вариант */ }
         using var bitmap = new System.Drawing.Bitmap(32, 32);
         using (var graphics = System.Drawing.Graphics.FromImage(bitmap))
         {

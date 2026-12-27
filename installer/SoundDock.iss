@@ -31,6 +31,7 @@ PrivilegesRequired=lowest
 CloseApplications=yes
 RestartApplications=no
 UninstallDisplayIcon={app}\SoundDock.exe
+SetupIconFile=..\SoundDock.ico
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
 
 [Languages]

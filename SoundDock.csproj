@@ -14,6 +14,7 @@
     <!-- WPF initializes DPI awareness from the manifest before creating its first window. -->
     <NoWarn>$(NoWarn);WFAC010</NoWarn>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>SoundDock.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
