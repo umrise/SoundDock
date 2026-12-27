@@ -13,7 +13,7 @@ if (-not $Token) {
     if (Test-Path $tokenFile) { $Token = (Get-Content $tokenFile -Raw).Trim() }
 }
 if (-not $Token) { throw "Нет токена: -Token, переменная SOUNDDOCK_GITHUB_TOKEN или tools\github_token.txt" }
-if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Формат -Version: X.Y.Z" }
+if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw "Формат -Version: X.Y.Z или X.Y.Z.W" }
 
 $appDir = Split-Path $PSScriptRoot -Parent      # каталог приложения
 $repoRoot = Split-Path $appDir -Parent          # корень git-репозитория
