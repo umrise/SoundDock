@@ -10,9 +10,9 @@ namespace SoundDock.Services;
 /// </summary>
 internal sealed class SpectrumAnalyzer
 {
-    internal const int BandCount = 32;
+    internal const int BandCount = 44;
     private const double MinFrequency = 35;
-    private const double MaxFrequency = 20_000;
+    private const double MaxFrequency = 16_000;
     private const double BassMinFrequency = 30;
     private const double BassMaxFrequency = 180;
 
@@ -46,9 +46,9 @@ internal sealed class SpectrumAnalyzer
         _sampleBytes = _decoder.SampleBytes;
         _blockAlign = _decoder.BlockAlign;
 
-        // Approximately 170 ms window and 43 ms hops at ordinary device rates.
+        // Approximately 43 ms window and 11 ms hops at ordinary device rates.
         // Follow the actual device rate so the lowest log bands retain resolution.
-        _fftOrder = Math.Clamp((int)Math.Round(Math.Log2(format.SampleRate * .17)), 10, 15);
+        _fftOrder = Math.Clamp((int)Math.Round(Math.Log2(format.SampleRate * .04)), 10, 15);
         _fftSize = 1 << _fftOrder;
         _hopSize = _fftSize / 4;
 
@@ -75,12 +75,17 @@ internal sealed class SpectrumAnalyzer
 
         double binHz = format.SampleRate / (double)_fftSize;
         double nyquist = format.SampleRate / 2.0;
-        double ratio = MaxFrequency / MinFrequency;
+        // A small linear component prevents the first bands sharing a single FFT bin.
+        // Leave the ultrasonic tail out of the display; retain all audible bins up to 16 kHz.
+        double limit = Math.Min(MaxFrequency, nyquist);
+        double offset = Math.Min(100, (limit - MinFrequency) / 10);
+        double ratio = (limit + offset) / (MinFrequency + offset);
+        double low = MinFrequency;
         for (int b = 0; b < BandCount; b++)
         {
-            double low = MinFrequency * Math.Pow(ratio, b / (double)BandCount);
-            double high = MinFrequency * Math.Pow(ratio, (b + 1) / (double)BandCount);
+            double high = (MinFrequency + offset) * Math.Pow(ratio, (b + 1.0) / BandCount) - offset;
             _bands[b] = BuildRange(low, high, binHz, nyquist);
+            low = high;
         }
         _bassBand = BuildRange(BassMinFrequency, BassMaxFrequency, binHz, nyquist);
     }
@@ -177,9 +182,14 @@ internal sealed class SpectrumAnalyzer
             _bandPowers[b] = ReadPower(_bands[b]) * _binPowerScale;
             // Deliberately leave room at the top even for full-scale signals.
             // Every band has the same absolute scale; there is no per-band AGC.
-            _levels[b] = MapPower(_bandPowers[b], -72, 4);
+            // Keep a fixed noise floor and give transients more room than sustained tones.
+            // Make quiet cymbals visible without lifting silent bands.
+            double position = b / (BandCount - 1.0);
+            double tilt = 6 * position + 13 * position * position;
+            float level = MapPower(_bandPowers[b], -68 - .65 * tilt, -6 - tilt);
+            _levels[b] = level * (.45f + .55f * level);
         }
-        RawBass = MapPower(ReadPower(_bassBand) * _binPowerScale, -60, 0);
+        RawBass = MapPower(ReadPower(_bassBand) * _binPowerScale, -64, 0);
     }
 
     private double ReadPower((int First, int Last, double FirstWeight, double LastWeight) range)

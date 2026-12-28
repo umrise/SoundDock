@@ -1,0 +1,73 @@
+<Window x:Class="SoundDock.AppearanceWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:controls="clr-namespace:SoundDock.Controls"
+        Title="Оформление визуализатора" Width="484" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" Background="#121326" Foreground="{StaticResource Text}"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="{StaticResource Surface2}"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Padding" Value="14,8"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Frame" Background="{TemplateBinding Background}" CornerRadius="8"
+                                Padding="{TemplateBinding Padding}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="#DAB9FF"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="White"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Frame" Property="Opacity" Value=".75"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="#101022"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="CaretBrush" Value="White"/>
+            <Setter Property="BorderBrush" Value="#40435D"/>
+            <Setter Property="Padding" Value="3,5"/>
+        </Style>
+    </Window.Resources>
+    <Grid Margin="20,14,20,16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel>
+                <Border Background="#101022" CornerRadius="13" ClipToBounds="True" Padding="16,8,16,5">
+                    <controls:SpectrumBar x:Name="Preview" Height="86" IsHitTestVisible="False"/>
+                </Border>
+                <DockPanel Margin="0,14,0,9">
+                    <TextBlock Text="Палитра" FontSize="16" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="Current" Foreground="{StaticResource Accent}" TextAlignment="Right" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                </DockPanel>
+                <UniformGrid x:Name="Presets" Columns="2"/>
+                <Border x:Name="Gradient" Height="6" CornerRadius="3" Margin="4,12,4,5"/>
+                <UniformGrid x:Name="Points" Columns="5"/>
+                <StackPanel x:Name="Adjustments" Margin="0,9,0,0"/>
+            </StackPanel>
+        </ScrollViewer>
+        <StackPanel Grid.Row="1">
+            <DockPanel x:Name="Naming" Visibility="Collapsed" Margin="0,6,0,0">
+                <Button Content="Добавить" Click="Add_Click" DockPanel.Dock="Right" Margin="6,0,0,0"/>
+                <TextBox x:Name="StyleName" MaxLength="40" ToolTip="Название палитры"
+                         AutomationProperties.Name="Название палитры" VerticalContentAlignment="Center"/>
+            </DockPanel>
+            <TextBlock x:Name="Error" Foreground="#FF9CA8" TextWrapping="Wrap" Margin="0,4"/>
+        </StackPanel>
+        <DockPanel Grid.Row="2" LastChildFill="False">
+            <Button Content="Сохранить как…" Click="SaveAs_Click" x:Name="SaveAs" ToolTip="Добавь палитру и нажми «Применить», чтобы сохранить изменения"/>
+            <Button Content="Применить" x:Name="ApplyButton" DockPanel.Dock="Right" Background="#B988FF" Foreground="#151126"
+                    FontWeight="SemiBold" Click="Apply_Click" IsDefault="True"/>
+            <Button Content="Отмена" DockPanel.Dock="Right" Margin="0,0,8,0" Click="Cancel_Click"/>
+        </DockPanel>
+    </Grid>
+</Window>

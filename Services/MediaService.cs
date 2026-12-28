@@ -19,9 +19,14 @@ public sealed class MediaService : IDisposable
     private GlobalSystemMediaTransportControlsSessionTimelineProperties? _timeline;
     private TimeSpan _anchorPosition;
     private long _anchorTimestamp;
+    private TimeSpan _elapsedBase;
+    private readonly Stopwatch _elapsedWatch = new();
+    private long _elapsedVersion = -1;
     private bool _initializing;
     private bool _disposed;
     private long _metadataRequest;
+    private readonly SourceSelector _sourceSelector = new();
+    private string? _captureAumid;
 
     // Успех TryChangePlaybackPositionAsync проверяется по фактической позиции
     // таймлайна. Позиция в SMTC-кэше обновляется с задержкой (мгновенные
@@ -44,6 +49,13 @@ public sealed class MediaService : IDisposable
     public bool HasSession => _session != null;
     /// <summary>AUMID выбранной медиасессии (или текущей playing) — для привязки per-process захвата спектра.</summary>
     public string? CurrentSourceAppUserModelId => _session?.SourceAppUserModelId;
+    /// <summary>
+    /// AUMID для per-process захвата спектра: ручная сессия пользователя, иначе липкий
+    /// автоматический выбор (SourceSelector). Липкость гасит flip-flop «текущей»
+    /// SMTC-сессии между плеерами: короткое переключение внимания системы не
+    /// переподключает захват, поэтому спектр не замерзает на молчащем процессе.
+    /// </summary>
+    public string? CaptureSourceAumid => _captureAumid;
     public string? Title => _properties?.Title;
     public string? Artist => _properties?.Artist;
     public bool IsPlaying => _playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
@@ -62,6 +74,13 @@ public sealed class MediaService : IDisposable
         ? Clamp(_timeline!.MinSeekTime, _timeline.StartTime, _timeline.EndTime) : null;
     public TimeSpan? MaxSeekTime => HasTimeline
         ? Clamp(_timeline!.MaxSeekTime, _timeline.StartTime, _timeline.EndTime) : null;
+
+    /// <summary>Таймлайн можно показать: полный (с длительностью) или только отсчёт времени.</summary>
+    public bool HasElapsed => HasSession && (HasTimeline || IsPlaying || _elapsedBase > TimeSpan.Zero);
+    /// <summary>Позиция: полная с таймлайна, иначе отсчёт от старта воспроизведения (плеер без длительности).</summary>
+    public TimeSpan? Elapsed => !HasSession ? null : HasTimeline
+        ? Position
+        : _elapsedWatch.IsRunning ? _elapsedBase + _elapsedWatch.Elapsed : _elapsedBase;
 
     public TimeSpan? Position
     {
@@ -111,6 +130,12 @@ public sealed class MediaService : IDisposable
     {
         if (_disposed) return;
         SelectedSessionId = string.IsNullOrEmpty(id) ? null : id;
+        if (SelectedSessionId != null)
+        {
+            // Ручной выбор становится закреплённым источником захвата.
+            var prior = _sessions.FirstOrDefault(entry => entry.Item.Id == SelectedSessionId);
+            if (prior.Item != null) _sourceSelector.SetSticky(prior.Session.SourceAppUserModelId);
+        }
         RefreshSessions();
     }
 
@@ -164,6 +189,11 @@ public sealed class MediaService : IDisposable
                     GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing);
             if (target < 0 && _sessions.Count > 0) target = 0;
 
+            // Источник захвата: ручная сессия или липкий автоматический выбор.
+            _captureAumid = SelectedSessionId != null && target >= 0 && _sessions[target].Item.Id == SelectedSessionId
+                ? _sessions[target].Session.SourceAppUserModelId
+                : SelectCaptureSource(current);
+
             if (target < 0) SwitchSession(null, null);
             else SwitchSession(_sessions[target].Session, _sessions[target].Item.Id);
         }
@@ -172,9 +202,21 @@ public sealed class MediaService : IDisposable
             Trace.WriteLine(ex);
             _sessions.Clear();
             SelectedSessionId = null;
+            _captureAumid = null;
             SwitchSession(null, null);
         }
         StateChanged?.Invoke();
+    }
+
+    /// <summary>Липкий выбор источника захвата по снимку сессий SMTC.</summary>
+    private string? SelectCaptureSource(GlobalSystemMediaTransportControlsSession? current)
+    {
+        var candidates = _sessions.Select(entry => new SourceCandidate(
+            entry.Session.SourceAppUserModelId ?? "",
+            entry.Item.Name,
+            ReadPlayback(entry.Session)?.PlaybackStatus ==
+                GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)).ToList();
+        return _sourceSelector.Select(candidates, Stopwatch.GetTimestamp(), current?.SourceAppUserModelId);
     }
 
     private static string FriendlyName(string source)
@@ -210,6 +252,7 @@ public sealed class MediaService : IDisposable
         _playback = null;
         _timeline = null;
         _anchorPosition = TimeSpan.Zero;
+        SyncElapsedTracking();
         ThumbnailChanged?.Invoke(null);
         if (session == null) return;
 
@@ -267,6 +310,7 @@ public sealed class MediaService : IDisposable
         _playback = ReadPlayback(_session);
         try { _timeline = _session.GetTimelineProperties(); }
         catch (Exception ex) { Trace.WriteLine(ex); _timeline = null; }
+        SyncElapsedTracking();
         if (!HasTimeline) return;
 
         var timeline = _timeline!;
@@ -294,6 +338,26 @@ public sealed class MediaService : IDisposable
     {
         _anchorPosition = position;
         _anchorTimestamp = Stopwatch.GetTimestamp();
+    }
+
+    // Отсчёт времени для плееров без длительности: пауза замораживает, смена трека обнуляет.
+    private void SyncElapsedTracking()
+    {
+        if (_elapsedVersion != MediaVersion)
+        {
+            _elapsedVersion = MediaVersion;
+            _elapsedBase = TimeSpan.Zero;
+            _elapsedWatch.Reset();
+        }
+        if (IsPlaying)
+        {
+            if (!_elapsedWatch.IsRunning) _elapsedWatch.Start();
+        }
+        else if (_elapsedWatch.IsRunning)
+        {
+            _elapsedBase += _elapsedWatch.Elapsed;
+            _elapsedWatch.Reset();
+        }
     }
 
     private static TimeSpan Clamp(TimeSpan value, TimeSpan min, TimeSpan max) =>

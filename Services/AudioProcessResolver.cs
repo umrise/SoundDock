@@ -57,14 +57,26 @@ public static class AudioProcessResolver
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr hWnd);
 
-    public static AudioProcessTarget? Resolve(string aumid)
+    public static AudioProcessTarget? Resolve(string aumid) =>
+        ResolveCandidates(aumid).FirstOrDefault();
+
+    /// <summary>
+    /// Кандидаты процесса-источника для AUMID по убыванию вероятности:
+    /// процессы с Active-аудиосессиями (звук сейчас рендерится), затем
+    /// остальные сматченные сессии, в конце — перебор процессов. Дедуп по PID.
+    /// Для мультипроцессного плеера (Chromium: main/renderer/gpu/audio-service)
+    /// рендерит звук только один процесс; владелец подтверждает выбор пробой.
+    /// </summary>
+    public static IReadOnlyList<AudioProcessTarget> ResolveCandidates(string aumid)
     {
-        if (string.IsNullOrWhiteSpace(aumid)) return null;
+        if (string.IsNullOrWhiteSpace(aumid)) return Array.Empty<AudioProcessTarget>();
 
         // 0. Окна процессов с этим AUMID -> нормализованные exe-пути (связка AUMID<->процесс).
         var windowPaths = WindowAumidPaths(aumid);
 
         // 1. Аудиосессии дефолтного render-эндпойнта.
+        var byPid = new Dictionary<uint, AudioSessionControl>();
+        var sequence = new List<(uint Pid, bool Active)>();
         try
         {
             using var enumerator = new MMDeviceEnumerator();
@@ -72,7 +84,6 @@ public static class AudioProcessResolver
             var sessions = device.AudioSessionManager.Sessions;
             device.AudioSessionManager.RefreshSessions();
 
-            AudioSessionControl? fallback = null;
             for (int i = 0; i < sessions.Count; i++)
             {
                 AudioSessionControl session;
@@ -81,20 +92,51 @@ public static class AudioProcessResolver
                 if (pid == 0) continue;
 
                 if (!SessionMatches(session, aumid, windowPaths)) continue;
-                if (session.State == AudioSessionState.AudioSessionStateActive)
-                    return BuildTarget(pid, aumid, session);
-                fallback ??= session;
+                bool active = session.State == AudioSessionState.AudioSessionStateActive;
+                sequence.Add((pid, active));
+                if (!byPid.ContainsKey(pid)) byPid[pid] = session;
             }
-            if (fallback is not null)
-                return BuildTarget(fallback.GetProcessID, aumid, fallback);
         }
         catch
         {
             // Эндпойнт/сессии недоступны — фолбэк по процессам ниже.
         }
 
-        // 2. Фолбэк: перебор процессов по пути/AUMID-семейству/окнам.
-        return ResolveByProcessScan(aumid, windowPaths);
+        var result = new List<AudioProcessTarget>();
+        var seen = new HashSet<uint>();
+        foreach (uint pid in OrderCandidatePids(sequence))
+        {
+            if (!byPid.TryGetValue(pid, out AudioSessionControl? session)) continue;
+            if (!seen.Add(pid)) continue;
+            result.Add(BuildTarget(pid, aumid, session));
+        }
+
+        // 2. Фолбэк: перебор процессов по пути/AUMID-семейству/окнам (хвост списка).
+        if (ResolveByProcessScan(aumid, windowPaths) is AudioProcessTarget scan && seen.Add(scan.Pid))
+            result.Add(scan);
+
+        return result;
+    }
+
+    /// <summary>
+    /// Порядок кандидатов: Active-сессии первыми (звук рендерится именно ими),
+    /// затем остальные; внутри группы — порядок перечисления; дедуп по PID.
+    /// </summary>
+    public static IReadOnlyList<uint> OrderCandidatePids(IEnumerable<(uint Pid, bool Active)> sessions)
+    {
+        var seen = new HashSet<uint>();
+        var result = new List<uint>();
+        foreach (var (pid, active) in sessions)
+        {
+            if (!active || !seen.Add(pid)) continue;
+            result.Add(pid);
+        }
+        foreach (var (pid, active) in sessions)
+        {
+            if (active || !seen.Add(pid)) continue;
+            result.Add(pid);
+        }
+        return result;
     }
 
     /// <summary>Нормализованные exe-пути видимых окон, чей AUMID окна равен заданному.</summary>

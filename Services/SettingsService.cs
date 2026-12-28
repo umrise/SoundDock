@@ -6,8 +6,11 @@ namespace SoundDock.Services;
 
 public sealed class AppSettings
 {
+    public SpectrumStyle Appearance { get; set; } = SpectrumStyle.Presets[0];
+    public List<SpectrumStyle> CustomStyles { get; set; } = [];
     public double? WindowLeft { get; set; }
     public double? WindowTop { get; set; }
+    public bool HotkeysExpanded { get; set; }
     public bool IsExpanded { get; set; }
     public bool Topmost { get; set; } = true;
     public bool AutoStart { get; set; }
@@ -33,6 +36,8 @@ public static class SettingsService
             var value = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath)) ?? new AppSettings();
             if (!HotkeyParser.TryParse(value.MicHotkey, out _, out _)) value.MicHotkey = "Ctrl+Alt+F11";
             if (!HotkeyParser.TryParse(value.MuteHotkey, out _, out _)) value.MuteHotkey = "Ctrl+Alt+F12";
+            if (value.Appearance?.Valid() != true) value.Appearance = SpectrumStyle.Presets[0];
+            value.CustomStyles = (value.CustomStyles ?? []).Where(style => style?.Valid() == true).ToList();
             return value;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
@@ -42,7 +47,7 @@ public static class SettingsService
         }
     }
 
-    public static void Save(AppSettings settings)
+    public static bool Save(AppSettings settings)
     {
         string temporaryPath = Path.Combine(DirectoryPath, $".settings-{Guid.NewGuid():N}.tmp");
         try
@@ -50,10 +55,12 @@ public static class SettingsService
             Directory.CreateDirectory(DirectoryPath);
             File.WriteAllText(temporaryPath, JsonSerializer.Serialize(settings, Options));
             File.Move(temporaryPath, SettingsPath, overwrite: true);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Trace.TraceWarning("SoundDock settings save: {0}", ex.Message);
+            return false;
         }
         finally
         {

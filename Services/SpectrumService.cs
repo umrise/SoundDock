@@ -10,11 +10,11 @@ namespace SoundDock.Services;
 public sealed class SpectrumService : IDisposable
 {
     public const int BandCount = SpectrumAnalyzer.BandCount;
-    private const double StaleSeconds = .5;
+    private const double StaleSeconds = .16;
     private const double PollSeconds = .7;
     private const double RetrySeconds = 3;
-    private const double AttackSeconds = .035;
-    private const double ReleaseSeconds = .20;
+    private const double SilentRebindSeconds = 6;
+    private const double ProbeSeconds = 2.0;
 
     private readonly OutputService _output;
     private readonly AutoResetEvent _wake = new(false);
@@ -26,7 +26,6 @@ public sealed class SpectrumService : IDisposable
     // target selection, and the lifetime of the WASAPI sessions.
     private bool _disposed;
     private bool _resetDisplay = true;
-    private long _lastTick;
     private float _rawBass;
     private CaptureSession? _displaySession;
 
@@ -69,6 +68,11 @@ public sealed class SpectrumService : IDisposable
     private uint _processPid;
     private long _processLastRetry;
     private long _processLastAliveCheck;
+    private readonly SilenceWatchdog _processWatchdog = new();
+    private long _processLastSilentRebind;
+    private bool _watchdogSilenceLogged;
+    private IReadOnlyList<AudioProcessTarget> _processCandidates = Array.Empty<AudioProcessTarget>();
+    private readonly ProcessProbe _processProbe = new();
     private int _processOpenAttempts;
     private string? _processError;
 
@@ -217,6 +221,7 @@ public sealed class SpectrumService : IDisposable
         _lastError = null;
         _emptyActivePolls = 0;
         _lastRetry = 0;
+        PerfLog.Event($"capture target -> {id ?? "null"}");
         OpenTarget(now);
     }
 
@@ -232,10 +237,12 @@ public sealed class SpectrumService : IDisposable
         {
             _openAttempts++;
             _session = CaptureSession.Open(_targetId, _formatIndex);
+            PerfLog.Event($"capture open ok: {_session.DeviceName}, mode={CaptureSession.FormatModeName(_formatIndex)}");
         }
         catch (Exception ex)
         {
             _lastError = FormatError(ex);
+            PerfLog.Event($"capture open FAIL: {_lastError}");
             Debug.WriteLine($"Spectrum capture unavailable: {_lastError}");
         }
     }
@@ -247,6 +254,7 @@ public sealed class SpectrumService : IDisposable
     {
         if (_session?.Error is { } error) _lastError = error;
         _formatIndex = (_formatIndex + 1) % 3;
+        PerfLog.Event($"capture retry: {_session?.Error ?? _lastError ?? "no error"}, mode={_formatIndex}");
         OpenTarget(now);
     }
 
@@ -283,6 +291,69 @@ public sealed class SpectrumService : IDisposable
             ReleaseProcessCapture();
         }
 
+        // Watchdog «пакеты идут, спектр молчит»: захват мог привязаться не к тому
+        // процессу (мультипроцессный плеер или flip-flop SMTC). При устойчивой
+        // тишине резолвим PID заново; если он сменился — переподключаем захват.
+        if (_processCapture != null &&
+            (_processLastSilentRebind == 0 ||
+             Stopwatch.GetElapsedTime(_processLastSilentRebind, now).TotalSeconds >= RetrySeconds))
+        {
+            bool packetsFresh = _processLastPacketTicks != 0 &&
+                Stopwatch.GetElapsedTime(_processLastPacketTicks, now).TotalSeconds < 1;
+            bool hasSignal;
+            lock (_processSnapshotLock) hasSignal = _processHasSignal;
+            _processWatchdog.Update(now, packetsFresh, hasSignal);
+            if (_processWatchdog.SilenceExceeded(now, SilentRebindSeconds))
+            {
+                _processLastSilentRebind = now;
+                AudioProcessTarget? fresh = AudioProcessResolver.Resolve(_processAumidActive ?? "");
+                if (fresh is not null && fresh.Pid != _processPid)
+                {
+                    PerfLog.Event($"silent watchdog: rebind pid {_processPid} -> {fresh.Pid} ({fresh.Label})");
+                    _processLastRetry = 0;
+                    ReleaseProcessCapture();
+                }
+                else if (!_watchdogSilenceLogged)
+                {
+                    // Тишина при том же PID: захват жив, но процесс молчит —
+                    // вероятно, реальная пауза/тихий процесс. Логируем один раз.
+                    _watchdogSilenceLogged = true;
+                    PerfLog.Event($"silent watchdog: silence >= {SilentRebindSeconds:0}s, pid={_processPid} unchanged ({_processLabel})");
+                }
+            }
+            else if (_watchdogSilenceLogged)
+            {
+                _watchdogSilenceLogged = false;
+            }
+        }
+
+        // Опрос кандидатов: при мультипроцессном плеере настоящий рендерер
+        // звука подтверждается только сигналом; молчащий кандидат — следующий.
+        if (_processCapture != null && _processProbe.CurrentIndex >= 0)
+        {
+            bool hasSignal;
+            lock (_processSnapshotLock) hasSignal = _processHasSignal;
+            switch (_processProbe.Update(now, hasSignal, ProbeSeconds))
+            {
+                case ProbeDecision.Settled:
+                    PerfLog.Event($"probe settled: pid={_processPid} ({_processLabel})");
+                    _processProbe.Reset();
+                    break;
+                case ProbeDecision.NextCandidate:
+                    AudioProcessTarget next = _processCandidates[_processProbe.CurrentIndex];
+                    PerfLog.Event($"probe: pid={_processPid} silent {ProbeSeconds:0.#}s, next candidate pid={next.Pid} ({next.Label})");
+                    ReleaseProcessCapture();
+                    _processLastPacketTicks = 0;
+                    ActivateProcessCandidate(next);
+                    break;
+                case ProbeDecision.Exhausted:
+                    PerfLog.Event($"probe exhausted: all {_processCandidates.Count} candidates silent; reopen with fresh resolve");
+                    ReleaseProcessCapture();
+                    _processProbe.Reset();
+                    break;
+            }
+        }
+
         // Недоступный источник повторяем: приложение может запуститься позже,
         // а перезапуск даёт новый PID — резолв всегда свежий.
         if (_processCapture == null && ProcessRetryDue(Stopwatch.GetTimestamp()))
@@ -305,6 +376,8 @@ public sealed class SpectrumService : IDisposable
         ReleaseProcessCapture();
         _processLastPacketTicks = 0;
         _processLastFrameTicks = 0;
+        _processWatchdog.Reset();
+        _watchdogSilenceLogged = false;
         _processHasSignal = false;
         _processRawBass = 0;
         _processSignalState = CaptureSignalState.NoPackets;
@@ -316,30 +389,38 @@ public sealed class SpectrumService : IDisposable
         try
         {
             _processOpenAttempts++;
-            AudioProcessTarget? target = AudioProcessResolver.Resolve(_processAumidActive);
-            if (target is null) return; // «Источник недоступен.» — повтор через RetrySeconds.
-            _processPid = target.Pid;
-            _processLabel = target.Label;
-            _processBrowser = target.IsBrowser;
-
-            var capture = new ProcessLoopbackCapture();
-            capture.DataAvailable += OnProcessData;
-            if (!capture.ActivateProcess(target.Pid))
-            {
-                _processError = capture.LastError ?? "Не удалось активировать захват процесса.";
-                capture.DataAvailable -= OnProcessData;
-                capture.Dispose();
-                return;
-            }
-            _processCapture = capture;
-            _processAnalyzer = new SpectrumAnalyzer(
-                capture.WaveFormat ?? WaveFormat.CreateIeeeFloatWaveFormat(48_000, 2));
+            _processCandidates = AudioProcessResolver.ResolveCandidates(_processAumidActive);
+            if (_processCandidates.Count == 0) return; // «Источник недоступен.» — повтор через RetrySeconds.
+            _processProbe.Start(_processCandidates.Count, now);
+            ActivateProcessCandidate(_processCandidates[0]);
         }
         catch (Exception ex)
         {
             _processError = FormatError(ex);
             Debug.WriteLine($"Process loopback unavailable: {_processError}");
         }
+    }
+
+    private void ActivateProcessCandidate(AudioProcessTarget target)
+    {
+        _processPid = target.Pid;
+        _processLabel = target.Label;
+        _processBrowser = target.IsBrowser;
+
+        var capture = new ProcessLoopbackCapture();
+        capture.DataAvailable += OnProcessData;
+        if (!capture.ActivateProcess(target.Pid))
+        {
+            _processError = capture.LastError ?? "Не удалось активировать захват процесса.";
+            PerfLog.Event($"process capture activate FAIL pid={target.Pid}: {_processError}");
+            capture.DataAvailable -= OnProcessData;
+            capture.Dispose();
+            return;
+        }
+        _processCapture = capture;
+        _processAnalyzer = new SpectrumAnalyzer(
+            capture.WaveFormat ?? WaveFormat.CreateIeeeFloatWaveFormat(48_000, 2));
+        PerfLog.Event($"process capture open ok: {target.Label}, pid={target.Pid}, browser={target.IsBrowser}");
     }
 
     private void ReleaseProcessCapture()
@@ -356,24 +437,31 @@ public sealed class SpectrumService : IDisposable
     private void OnProcessData(byte[] buffer)
     {
         if (buffer.Length == 0) return;
+        long perfStart = Stopwatch.GetTimestamp();
         try
         {
             Interlocked.Exchange(ref _processLastPacketTicks, Stopwatch.GetTimestamp());
             SpectrumAnalyzer? analyzer = _processAnalyzer;
             if (analyzer is null) return;
-            if (!analyzer.Process(buffer.AsSpan())) return;
-            lock (_processSnapshotLock)
+            double peak = 0;
+            if (analyzer.Process(buffer.AsSpan()))
             {
-                analyzer.Levels.CopyTo(_processLevels);
-                _processRawBass = analyzer.RawBass;
-                _processHasSignal = false;
-                foreach (float level in _processLevels)
-                    if (level > .001f) { _processHasSignal = true; break; }
-                _processLastFrameTicks = Stopwatch.GetTimestamp();
+                lock (_processSnapshotLock)
+                {
+                    analyzer.Levels.CopyTo(_processLevels);
+                    _processRawBass = analyzer.RawBass;
+                    _processHasSignal = false;
+                    foreach (float level in _processLevels)
+                        if (level > .001f) { _processHasSignal = true; break; }
+                    peak = _processLevels.Max();
+                    _processLastFrameTicks = Stopwatch.GetTimestamp();
+                }
             }
+            PerfLog.Packet(perfStart, Stopwatch.GetTimestamp(), peak);
         }
         catch (Exception ex)
         {
+            PerfLog.Event($"process OnData FAIL: {ex.Message}");
             Debug.WriteLine($"Process spectrum data: {ex.Message}");
         }
     }
@@ -494,16 +582,17 @@ public sealed class SpectrumService : IDisposable
     public void GetBands(Span<float> target)
     {
         if (target.Length != BandCount) return;
+        long perfStart = Stopwatch.GetTimestamp();
         long now = Stopwatch.GetTimestamp();
-        double seconds = _lastTick == 0 ? 1.0 / 30 : Stopwatch.GetElapsedTime(_lastTick, now).TotalSeconds;
-        _lastTick = now;
 
         Span<float> fresh = stackalloc float[BandCount];
         fresh.Clear();
         _rawBass = 0;
 
         CaptureRequest request = Volatile.Read(ref _request);
-        if (request.Enabled && !_disposed)
+        bool enabled = request.Enabled && !_disposed;
+        string reason = enabled ? "rebinding" : "disabled";
+        if (enabled)
         {
             request = RequestCapture(true);
             CaptureView? view = Volatile.Read(ref _view);
@@ -524,7 +613,10 @@ public sealed class SpectrumService : IDisposable
                         {
                             _processLevels.AsSpan().CopyTo(fresh);
                             _rawBass = _processRawBass;
+                            reason = "process";
                         }
+                        else
+                            reason = _processLastFrameTicks == 0 ? "process-noframe" : "process-stale";
                     }
                 }
                 else
@@ -535,9 +627,16 @@ public sealed class SpectrumService : IDisposable
                         _resetDisplay = true;
                     }
                     if (!TargetSilenced(request, view.TargetId, view.Endpoints))
-                        view.Session?.TryCopySnapshot(fresh, now, out _rawBass);
+                    {
+                        CaptureSignalState signal =
+                            view.Session?.TryCopySnapshot(fresh, now, out _rawBass) ?? CaptureSignalState.NoPackets;
+                        reason = signal.ToString();
+                    }
                     else
+                    {
                         StatusText = "Выход звука отключён.";
+                        reason = "silenced";
+                    }
                 }
             }
             else
@@ -545,28 +644,30 @@ public sealed class SpectrumService : IDisposable
                 _displaySession = null;
                 _resetDisplay = true;
                 StatusText = "Подключаем источник звука…";
+                reason = "rebinding";
             }
         }
         else
         {
             StatusText = "Визуализатор остановлен.";
+            reason = "disabled";
         }
 
-        if (_resetDisplay)
+        bool didReset = _resetDisplay;
+        if (didReset)
         {
             target.Clear();
             _resetDisplay = false;
         }
-        double dt = Math.Clamp(seconds, .001, .5);
-        float attack = (float)(1 - Math.Exp(-dt / AttackSeconds));
-        float release = (float)(1 - Math.Exp(-dt / ReleaseSeconds));
-        for (int b = 0; b < BandCount; b++)
+        else
         {
-            float previous = float.IsFinite(target[b]) ? Math.Clamp(target[b], 0f, 1f) : 0f;
-            float next = fresh[b];
-            float value = previous + (next - previous) * (next >= previous ? attack : release);
-            target[b] = value < .001f ? 0f : Math.Clamp(value, 0f, 1f);
+            // Сглаживание атаки/спада живёт в SpectrumBar (единое на весь путь отрисовки).
+            fresh.CopyTo(target);
         }
+        bool zero = true;
+        foreach (float level in target)
+            if (level > 0) { zero = false; break; }
+        PerfLog.GetBands(perfStart, Stopwatch.GetTimestamp(), enabled, zero, didReset ? "reset" : reason);
     }
 
     private string GetStatus(long now, CaptureRequest request)
@@ -620,7 +721,6 @@ public sealed class SpectrumService : IDisposable
     {
         _rawBass = 0;
         _resetDisplay = true;
-        _lastTick = 0;
         _displaySession = null;
         StatusText = "Визуализатор остановлен.";
     }
@@ -643,6 +743,8 @@ public sealed class SpectrumService : IDisposable
         _processLastAliveCheck = 0;
         _processOpenAttempts = 0;
         _processError = null;
+        _processCandidates = Array.Empty<AudioProcessTarget>();
+        _processProbe.Reset();
         _lastPoll = 0;
         _lastSignal = 0;
         _lastRetry = 0;
@@ -756,6 +858,7 @@ public sealed class SpectrumService : IDisposable
         private void OnData(object? sender, WaveInEventArgs e)
         {
             if (!_running || e.BytesRecorded <= 0) return;
+            long perfStart = Stopwatch.GetTimestamp();
             try
             {
                 int count = Math.Min(e.BytesRecorded, e.Buffer.Length);
@@ -763,23 +866,27 @@ public sealed class SpectrumService : IDisposable
                 Interlocked.Increment(ref _packetCount);
                 Interlocked.Add(ref _byteCount, count);
                 Interlocked.Exchange(ref _lastPacketTimestamp, now);
-                if (!_analyzer.Process(e.Buffer.AsSpan(0, count))) return;
-                lock (_snapshotLock)
+                if (_analyzer.Process(e.Buffer.AsSpan(0, count)))
                 {
-                    if (!_running) return;
-                    _analyzer.Levels.CopyTo(_snapshot);
-                    _bass = _analyzer.RawBass;
-                    _hasSignal = false;
-                    foreach (float level in _snapshot)
-                        if (level > .001f) { _hasSignal = true; break; }
-                    _frameCount++;
-                    _lastFrameTimestamp = Stopwatch.GetTimestamp();
+                    lock (_snapshotLock)
+                    {
+                        if (!_running) return;
+                        _analyzer.Levels.CopyTo(_snapshot);
+                        _bass = _analyzer.RawBass;
+                        _hasSignal = false;
+                        foreach (float level in _snapshot)
+                            if (level > .001f) { _hasSignal = true; break; }
+                        _frameCount++;
+                        _lastFrameTimestamp = Stopwatch.GetTimestamp();
+                    }
                 }
+                PerfLog.Packet(perfStart, Stopwatch.GetTimestamp());
             }
             catch (Exception ex)
             {
                 _error = FormatError(ex);
                 _running = false;
+                PerfLog.Event($"capture OnData FAIL: {_error}");
                 Debug.WriteLine($"Spectrum capture error: {_error}");
             }
         }
@@ -788,6 +895,7 @@ public sealed class SpectrumService : IDisposable
         {
             if (e.Exception != null) _error = FormatError(e.Exception);
             _running = false;
+            PerfLog.Event($"capture stopped: {DeviceName}; error={_error ?? "-"}");
             if (_error != null) Debug.WriteLine($"Spectrum capture stopped: {_error}");
         }
 

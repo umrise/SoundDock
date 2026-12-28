@@ -25,7 +25,7 @@ public static class UpdateService
     private const string Executable = "SoundDock.exe";
     internal const string UpdateMutexName = "SoundDock_Update";
     public const string DefaultManifestUrl =
-        "https://github.com/xaomi5p-bit/SoundDock/releases/latest/download/update.json";
+        "https://github.com/umrise/SoundDock/releases/latest/download/update.json";
     private static readonly string[] RequiredFiles =
     {
         Executable, "SoundDock.dll", "SoundDock.deps.json", "SoundDock.runtimeconfig.json",

@@ -11,6 +11,7 @@ using System.Windows.Threading;
 using Microsoft.Win32;
 using SoundDock.Services;
 using Windows.Storage.Streams;
+using MediaColor = System.Windows.Media.Color;
 
 namespace SoundDock;
 
@@ -63,7 +64,10 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        BrandLine.Loaded += (_, _) => BrandLine.Height = 2 / VisualTreeHelper.GetDpi(BrandLine).DpiScaleY;
+        DpiChanged += (_, e) => BrandLine.Height = 2 / e.NewDpi.DpiScaleY;
         _settings = SettingsService.Load();
+        Spectrum.ApplyStyle(_settings.Appearance);
         _output = new OutputService(null);
         _mic = new MicService(null);
         _media = new MediaService();
@@ -78,13 +82,14 @@ public partial class MainWindow : Window
         _scrubTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
         _scrubTimer.Tick += (_, _) => ScrubTick();
         _spectrumService = new SpectrumService(_output);
-        _spectrumTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+        _spectrumTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
         _spectrumTimer.Tick += (_, _) =>
         {
+            long perfStart = Stopwatch.GetTimestamp();
             _spectrumService.GetBands(_bandBuffer);
-            Spectrum.SetRawBass(_spectrumService.RawBass);
-            Spectrum.SetLevels(_bandBuffer);
+            Spectrum.SetLevels(_bandBuffer, _spectrumService.RawBass);
             UpdateSpectrumStatus();
+            PerfLog.Tick(perfStart, Stopwatch.GetTimestamp());
         };
 
         _output.StateChanged += QueueAudioRefresh;
@@ -94,6 +99,7 @@ public partial class MainWindow : Window
         _media.StateChanged += QueueMediaRefresh;
         _media.ThumbnailChanged += QueueCover;
         _hotkeys.HotkeyPressed += OnHotkey;
+        IsVisibleChanged += (_, _) => PerfLog.Visible(IsVisible);
 
         FillDevices();
         UpdateOutputUi();
@@ -117,6 +123,8 @@ public partial class MainWindow : Window
             _updateTimer.Start();
             await CheckUpdatesAsync();
         };
+        HotkeyToggle.IsChecked = _settings.HotkeysExpanded;
+        HotkeyFields.Visibility = _settings.HotkeysExpanded ? Visibility.Visible : Visibility.Collapsed;
         MicHotkeyBox.Text = _settings.MicHotkey;
         MuteHotkeyBox.Text = _settings.MuteHotkey;
         SetExpanded(_settings.IsExpanded, animate: false, save: false);
@@ -151,6 +159,7 @@ public partial class MainWindow : Window
             }
             else
             {
+                _appearance?.Close();
                 _micTimer.Stop();
                 _mediaTimer.Stop();
                 UpdateSpectrumActivity();
@@ -263,7 +272,9 @@ public partial class MainWindow : Window
         if (!VolumeSlider.IsMouseCaptureWithin) VolumeSlider.Value = percentage;
         VolText.Text = available ? $"{VolumeSlider.Value:0}%" : "—";
         bool muted = _output.IsMuted;
-        MuteBtn.Content = muted ? "\uE74F" : "\uE767";
+        SpeakerWave1.Visibility = muted ? Visibility.Collapsed : Visibility.Visible;
+        SpeakerWave2.Visibility = muted ? Visibility.Collapsed : Visibility.Visible;
+        SpeakerSlash.Visibility = muted ? Visibility.Visible : Visibility.Collapsed;
         MuteBtn.ToolTip = available
             ? (muted ? "Включить звук" : "Выключить звук") + $" · {_output.DeviceName}"
             : "Нет устройства вывода";
@@ -289,12 +300,16 @@ public partial class MainWindow : Window
         bool muted = _mic.IsMuted;
         MicBtn.IsEnabled = SensSlider.IsEnabled = available;
         MicBtn.IsChecked = available && muted;
-        MicBtn.Content = muted ? "\uE74F" : "\uE720";
+        MicSlash.Visibility = muted ? Visibility.Visible : Visibility.Collapsed;
         MicBtn.ToolTip = available
             ? (muted ? "Включить микрофон" : "Выключить микрофон") + $" · {_mic.DeviceName}"
             : "Микрофон не найден";
-        MicLiveDot.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
-        MicLiveDot.Background = BrushResource(muted ? "TextDim" : "MicLive");
+        if (!available || muted)
+        {
+            _micVisualLevel = 0;
+            MicLevelBar.BeginAnimation(WidthProperty, null);
+            MicLevelBar.Width = 0;
+        }
         MicDeviceText.Text = available ? "Микрофон" : "Нет микрофона";
         if (!SensSlider.IsMouseCaptureWithin)
             SensSlider.Value = Math.Clamp(_mic.Sensitivity * 100, 0, 100);
@@ -325,14 +340,21 @@ public partial class MainWindow : Window
             : 0;
         if (_micVisualLevel < 0.005) _micVisualLevel = 0;
         double width = (MicLevelBar.Parent as FrameworkElement)?.ActualWidth ?? 0;
-        MicLevelBar.Width = width * _micVisualLevel;
-        MicLiveDot.Opacity = live ? 0.6 + 0.4 * _micVisualLevel : 0.5;
+        double targetWidth = width * _micVisualLevel;
+        if (live && SystemParameters.ClientAreaAnimation && Math.Abs(targetWidth - MicLevelBar.Width) > .1)
+            MicLevelBar.BeginAnimation(WidthProperty, new DoubleAnimation(targetWidth, TimeSpan.FromMilliseconds(90)));
+        else
+        {
+            MicLevelBar.BeginAnimation(WidthProperty, null);
+            MicLevelBar.Width = targetWidth;
+        }
+
     }
 
     private void UpdateSpectrumActivity()
     {
         if (_disposed) return;
-        if (IsVisible && _expanded)
+        if (IsVisible)
         {
             _spectrumService.Rebind();
             if (!_spectrumTimer.IsEnabled) _spectrumTimer.Start();
@@ -395,12 +417,18 @@ public partial class MainWindow : Window
         ArtistText.Text = available ? _media.Artist ?? "" : "Запустите музыку или видео";
         TitleText.ToolTip = TitleText.Text;
         ArtistText.ToolTip = ArtistText.Text;
-        PlayPauseBtn.Content = _media.IsPlaying ? "\uE769" : "\uE768";
+        PlayGlyph.Visibility = _media.IsPlaying ? Visibility.Collapsed : Visibility.Visible;
+        PauseGlyph.Visibility = _media.IsPlaying ? Visibility.Visible : Visibility.Collapsed;
         PlayPauseBtn.IsEnabled = available && _media.CanPlayPause;
         PrevBtn.IsEnabled = available && _media.CanPrev;
         NextBtn.IsEnabled = available && _media.CanNext;
         if (!available) ResetCover();
-        TimelineRow.Visibility = available && _media.HasTimeline ? Visibility.Visible : Visibility.Collapsed;
+        bool fullTimeline = available && _media.HasTimeline;
+        bool elapsedOnly = available && !fullTimeline && _media.HasElapsed;
+        TimelineRow.Visibility = available && (fullTimeline || _media.HasElapsed) ? Visibility.Visible : Visibility.Collapsed;
+        SeekSlider.Visibility = fullTimeline ? Visibility.Visible : Visibility.Collapsed;
+        DurText.Visibility = fullTimeline ? Visibility.Visible : Visibility.Collapsed;
+        ElapsedLabel.Visibility = elapsedOnly ? Visibility.Visible : Visibility.Collapsed;
         SeekSlider.IsEnabled = _media.CanSeek;
 
         UpdateUi(() =>
@@ -411,9 +439,9 @@ public partial class MainWindow : Window
             SetComboSelection(MediaSessionCombo, items, preference ?? "");
         });
 
-        // Автоматический режим: спектр привязан к приложению текущей медиасессии.
+        // Автоматический режим: спектр привязан к липкому источнику (гасит flip-flop SMTC).
         if (!_spectrumSystemWide)
-            _spectrumService.ProcessAumid = _media.CurrentSourceAppUserModelId;
+            _spectrumService.ProcessAumid = _media.CaptureSourceAumid;
         UpdateMediaPosition();
     }
 
@@ -438,7 +466,21 @@ public partial class MainWindow : Window
 
     private void UpdateMediaPosition()
     {
-        if (!IsVisible || !_media.HasSession || !_media.HasTimeline) return;
+        long perfStart = Stopwatch.GetTimestamp();
+        try { UpdateMediaPositionCore(); }
+        finally { PerfLog.Media(perfStart, Stopwatch.GetTimestamp()); }
+    }
+
+    private void UpdateMediaPositionCore()
+    {
+        if (!IsVisible || !_media.HasSession) return;
+        if (!_media.HasTimeline)
+        {
+            // Плеер не отдаёт длительность (стримы, голосовые Telegram, Яндекс): показываем только отсчёт.
+            if (_media.Elapsed is { } elapsed)
+                UpdateUi(() => PosText.Text = FormatTime(elapsed));
+            return;
+        }
         if (_media.Position is not { } position || _media.EndTime is not { } end) return;
         TimeSpan start = _media.StartTime ?? TimeSpan.Zero;
         TimeSpan min = _media.CanSeek ? _media.MinSeekTime ?? start : start;
@@ -455,6 +497,7 @@ public partial class MainWindow : Window
         UpdateUi(() =>
         {
             DurText.Text = FormatTime(end - start);
+            double span = (max - min).TotalSeconds;
             if (_seekPending || _seekDragging || _seeking)
             {
                 PosText.Text = FormatTime(TimeSpan.FromSeconds(SeekSlider.Value) - start);
@@ -621,6 +664,7 @@ public partial class MainWindow : Window
             CoverImage.Source = bitmap;
             CoverImage.Visibility = Visibility.Visible;
             NoCoverIcon.Visibility = Visibility.Collapsed;
+            ApplyAccentFromCover(bitmap);
             if (SystemParameters.ClientAreaAnimation)
             {
                 var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180))
@@ -642,6 +686,148 @@ public partial class MainWindow : Window
         CoverImage.Source = null;
         CoverImage.Visibility = Visibility.Collapsed;
         NoCoverIcon.Visibility = Visibility.Visible;
+        ResetAccent();
+    }
+
+    private static readonly MediaColor DefaultAccent = MediaColor.FromRgb(0xBA, 0x81, 0xFF);
+
+    private void ResetAccent() => SetAccentResources(DefaultAccent);
+
+    /// <summary>Заменяет ресурсы акцента целиком: кисть в ресурсах может быть frozen, мутируем только через новый экземпляр.</summary>
+    private void SetAccentResources(MediaColor accent)
+    {
+        // Keep the cover tint subtle so that controls stay readable on dark artwork.
+        Resources["RingBrush"] = new SolidColorBrush(MediaColor.FromRgb(
+            (byte)((3 * DefaultAccent.R + accent.R) / 4),
+            (byte)((3 * DefaultAccent.G + accent.G) / 4),
+            (byte)((3 * DefaultAccent.B + accent.B) / 4)));
+    }
+
+    /// <summary>Оттенок → HSL, светлота сдвинута на dl; насыщенность сохранена.</summary>
+    private static MediaColor ShiftLightness(MediaColor c, double dl)
+    {
+        double r = c.R / 255.0, g = c.G / 255.0, b = c.B / 255.0;
+        double max = Math.Max(r, Math.Max(g, b)), min = Math.Min(r, Math.Min(g, b));
+        double l = (max + min) / 2, d = max - min;
+        double s = d <= 0.0001 ? 0 : d / (1 - Math.Abs(2 * l - 1));
+        double h;
+        if (d <= 0.0001) h = 0;
+        else if (max == r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+        else if (max == g) h = ((b - r) / d + 2) / 6;
+        else h = ((r - g) / d + 4) / 6;
+        l = Math.Clamp(l + dl, 0.1, 0.92);
+        double q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+        double p = 2 * l - q;
+        double Channel(double t)
+        {
+            if (t < 0) t += 1;
+            if (t > 1) t -= 1;
+            if (t < 1.0 / 6.0) return p + (q - p) * 6 * t;
+            if (t < 0.5) return q;
+            if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6;
+            return p;
+        }
+        return MediaColor.FromRgb(
+            (byte)Math.Round(Channel(h + 1.0 / 3.0) * 255),
+            (byte)Math.Round(Channel(h) * 255),
+            (byte)Math.Round(Channel(h - 1.0 / 3.0) * 255));
+    }
+
+    /// <summary>
+    /// Живой акцент из обложки: доминирующий насыщенный оттенок → HSL-подсветка до живого цвета.
+    /// Серые/тёмные обложки оставляют цвет по умолчанию.
+    /// </summary>
+    private void ApplyAccentFromCover(BitmapSource bitmap)
+    {
+        try
+        {
+            int width = bitmap.PixelWidth, height = bitmap.PixelHeight;
+            int stride = width * 4;
+            var pixels = new byte[stride * height];
+            bitmap.CopyPixels(pixels, stride, 0);
+            var counts = new int[12];
+            var sums = new long[12, 3];
+            for (int y = 0; y < height; y += 2)
+            {
+                int row = y * stride;
+                for (int x = 0; x < width; x += 2)
+                {
+                    int i = row + x * 4;
+                    byte b = pixels[i], g = pixels[i + 1], r = pixels[i + 2];
+                    if (pixels[i + 3] < 128) continue;
+                    int max = Math.Max(r, Math.Max(g, b));
+                    int min = Math.Min(r, Math.Min(g, b));
+                    if (max < 36 || max - min < 32) continue; // серые — не акцент; тёмные берём, они тоже красятся
+                    int d = max - min;
+                    int h = max == r ? ((g - b) * 60 / d + 360) % 360
+                          : max == g ? ((b - r) * 60 / d + 120) % 360
+                                     : ((r - g) * 60 / d + 240) % 360;
+                    int bucket = h / 30;
+                    counts[bucket]++;
+                    sums[bucket, 0] += r; sums[bucket, 1] += g; sums[bucket, 2] += b;
+                }
+            }
+            int best = -1;
+            for (int k = 0; k < 12; k++)
+                if (counts[k] > 0 && (best < 0 || counts[k] > counts[best])) best = k;
+            MediaColor accent = best < 0
+                ? MediaColor.FromRgb(0xBA, 0x81, 0xFF)
+                : ToVividAccent(MediaColor.FromRgb(
+                    (byte)(sums[best, 0] / counts[best]),
+                    (byte)(sums[best, 1] / counts[best]),
+                    (byte)(sums[best, 2] / counts[best])));
+            SetAccentResources(accent);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("SoundDock accent: {0}", ex.Message);
+        }
+    }
+
+    /// <summary>Средний цвет оттенка → HSL с насыщенностью 0.55–0.85 и светлотой 0.55–0.68: видно на тёмном фоне.</summary>
+    private static MediaColor ToVividAccent(MediaColor c)
+    {
+        double r = c.R / 255.0, g = c.G / 255.0, b = c.B / 255.0;
+        double max = Math.Max(r, Math.Max(g, b)), min = Math.Min(r, Math.Min(g, b));
+        double l = (max + min) / 2, d = max - min;
+        double s = d <= 0.0001 ? 0 : d / (1 - Math.Abs(2 * l - 1));
+        double h;
+        if (d <= 0.0001) h = 0;
+        else if (max == r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+        else if (max == g) h = ((b - r) / d + 2) / 6;
+        else h = ((r - g) / d + 4) / 6;
+        s = Math.Clamp(s, 0.55, 0.85);
+        l = Math.Clamp(l, 0.55, 0.68);
+        if (Math.Abs(s) < 0.0001)
+            return MediaColor.FromRgb((byte)(l * 255), (byte)(l * 255), (byte)(l * 255));
+        double q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+        double p = 2 * l - q;
+        double Channel(double t)
+        {
+            if (t < 0) t += 1;
+            if (t > 1) t -= 1;
+            if (t < 1.0 / 6.0) return p + (q - p) * 6 * t;
+            if (t < 0.5) return q;
+            if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6;
+            return p;
+        }
+        return MediaColor.FromRgb(
+            (byte)Math.Round(Channel(h + 1.0 / 3.0) * 255),
+            (byte)Math.Round(Channel(h) * 255),
+            (byte)Math.Round(Channel(h - 1.0 / 3.0) * 255));
+    }
+
+    private AppearanceWindow? _appearance;
+
+    private void Appearance_Click(object sender, RoutedEventArgs e)
+    {
+        if (_appearance == null)
+        {
+            _appearance = new AppearanceWindow(_settings, Spectrum) { Owner = this };
+            _appearance.Closed += (_, _) => _appearance = null;
+            _appearance.Show();
+        }
+        else _appearance.Activate();
     }
 
     private void HeaderBar_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
@@ -754,6 +940,15 @@ public partial class MainWindow : Window
         bool mic = _hotkeys.Register(_settings.MicHotkey, out _micHotkeyId);
         bool mute = _hotkeys.Register(_settings.MuteHotkey, out _muteHotkeyId);
         HotkeyStatus.Text = mic && mute ? "" : "Одна из клавиш недоступна.";
+    }
+
+    private void HotkeyToggle_Click(object sender, RoutedEventArgs e)
+    {
+        bool expanded = HotkeyToggle.IsChecked == true;
+        HotkeyFields.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        _settings.HotkeysExpanded = expanded;
+        SettingsService.Save(_settings);
+        if (expanded) Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(MakePositionVisible));
     }
 
     private void ApplyHotkeys_Click(object sender, RoutedEventArgs e)

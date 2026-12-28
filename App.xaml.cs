@@ -39,7 +39,7 @@ public partial class App : System.Windows.Application
                         return;
                     }
                 }
-                _mutex = new Mutex(true, "SoundDock_SingleInstance", out _ownsMutex);
+                _mutex = new Mutex(true, "SoundDock_SingleInstance_fix", out _ownsMutex);
             }
             finally
             {
@@ -57,6 +57,7 @@ public partial class App : System.Windows.Application
         var logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "SoundDock-trace.log");
         System.Diagnostics.Trace.Listeners.Add(new System.Diagnostics.TextWriterTraceListener(logPath) { Name = "File" });
         System.Diagnostics.Trace.AutoFlush = true;
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => Services.PerfLog.Dump("exit");
 
         Services.UpdateService.CleanupCompleted();
         _main = new MainWindow();

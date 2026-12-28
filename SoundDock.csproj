@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -9,13 +9,18 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SoundDock</AssemblyName>
     <RootNamespace>SoundDock</RootNamespace>
-    <Version>1.2.9.2</Version>
+    <Version>3.0.1</Version>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <!-- WPF initializes DPI awareness from the manifest before creating its first window. -->
     <NoWarn>$(NoWarn);WFAC010</NoWarn>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>SoundDock.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="SoundDock.Tests\**" />
+    <None Remove="SoundDock.Tests\**" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="NAudio" Version="2.2.1" />

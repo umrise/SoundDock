@@ -1,6 +1,6 @@
 {
-    "version":  "1.2.9.2",
-    "url":  "https://github.com/umrise/SoundDock/releases/download/v1.2.9.2/SoundDock-1.2.9.2-win-x64.zip",
-    "sha256":  "07112832db9bb78a6cb3e2d1e2e9939e2e732de74168b97d4937c080902ae6ff",
-    "size":  77150957
+  "url": "https://github.com/umrise/SoundDock/releases/download/v3.0.1/SoundDock-3.0.1-win-x64.zip",
+  "version": "3.0.1",
+  "size": 77163621,
+  "sha256": "8425e572972eec59b3e11390b9151f900705675c7c6c622d6a51fa48ba94d9e0"
 }

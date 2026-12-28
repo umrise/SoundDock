@@ -2,15 +2,15 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
     <!-- Палитра -->
-    <SolidColorBrush x:Key="Bg" Color="#1B1B22"/>
-    <SolidColorBrush x:Key="Surface" Color="#26262F"/>
-    <SolidColorBrush x:Key="Surface2" Color="#30303B"/>
-    <SolidColorBrush x:Key="Accent" Color="#7C6CF0"/>
-    <SolidColorBrush x:Key="AccentDim" Color="#5A4CC0"/>
-    <SolidColorBrush x:Key="Text" Color="#EAEAF2"/>
-    <SolidColorBrush x:Key="TextDim" Color="#9A9AAC"/>
+    <SolidColorBrush x:Key="Bg" Color="#111224"/>
+    <SolidColorBrush x:Key="Surface" Color="#1A1D32"/>
+    <SolidColorBrush x:Key="Surface2" Color="#25283E"/>
+    <SolidColorBrush x:Key="Accent" Color="#BA81FF"/>
+    <SolidColorBrush x:Key="AccentDim" Color="#7447C4"/>
+    <SolidColorBrush x:Key="Text" Color="#FAF9FF"/>
+    <SolidColorBrush x:Key="TextDim" Color="#BABBD1"/>
     <SolidColorBrush x:Key="Danger" Color="#F06C7E"/>
-    <SolidColorBrush x:Key="MicLive" Color="#4CD98B"/>
+    <SolidColorBrush x:Key="MicLive" Color="#61E5BC"/>
 
     <!-- Круглая кнопка-иконка -->
     <Style x:Key="IconButton" TargetType="Button">
@@ -27,9 +27,6 @@
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource Accent}"/>
-                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Bd" Property="Background" Value="{StaticResource Surface2}"/>
                         </Trigger>
@@ -46,9 +43,41 @@
         </Setter>
     </Style>
 
+    <!-- Воспроизведение и пауза -->
+    <Style x:Key="PlayCapsuleButton" TargetType="Button">
+        <Setter Property="Foreground" Value="#DABBFF"/>
+        <Setter Property="Background" Value="#322452"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid Background="Transparent">
+                        <Border x:Name="Capsule" Height="34" CornerRadius="17" VerticalAlignment="Center"
+                                Background="{TemplateBinding Background}"/>
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter Property="Background" Value="#422F69"/>
+                            <Setter Property="Foreground" Value="#EAD9FF"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter Property="Background" Value="#291F45"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Background" Value="{StaticResource Surface2}"/>
+                            <Setter Property="Foreground" Value="#77778F"/>
+                            <Setter Property="Cursor" Value="Arrow"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <!-- Акцентная круглая кнопка (mute-переключатели) -->
     <Style x:Key="ToggleRoundButton" TargetType="ToggleButton" >
-        <Setter Property="Background" Value="{StaticResource Surface}"/>
+        <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{StaticResource Text}"/>
         <Setter Property="BorderThickness" Value="0"/>
         <Setter Property="Cursor" Value="Hand"/>
@@ -61,9 +90,6 @@
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource Accent}"/>
-                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Bd" Property="Background" Value="{StaticResource Surface2}"/>
                         </Trigger>
@@ -82,19 +108,27 @@
     <!-- Тонкий ползунок -->
     <Style x:Key="SlimSlider" TargetType="Slider">
         <Setter Property="Foreground" Value="{StaticResource Accent}"/>
-        <Setter Property="Background" Value="#3A3A46"/>
+        <Setter Property="Background" Value="#393B53"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Slider">
                     <Grid VerticalAlignment="Center" MinHeight="18" Background="Transparent">
-                        <Border Height="4" CornerRadius="2" Background="{TemplateBinding Background}"/>
+                        <Border Height="4" Margin="9,0" CornerRadius="2" Background="#36364F"/>
                         <Track x:Name="PART_Track" VerticalAlignment="Center">
                             <Track.DecreaseRepeatButton>
                                 <RepeatButton Command="Slider.DecreaseLarge">
                                     <RepeatButton.Template>
                                         <ControlTemplate TargetType="RepeatButton">
-                                            <Border Height="4" CornerRadius="2" Background="{StaticResource Accent}"/>
+                                            <Border Height="4" CornerRadius="2" Margin="9,0,-9,0">
+                                                <Border.Background>
+                                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                                        <GradientStop Color="#7842EC" Offset="0"/>
+                                                        <GradientStop Color="#B576FF" Offset=".65"/>
+                                                        <GradientStop Color="#DAB9FF" Offset="1"/>
+                                                    </LinearGradientBrush>
+                                                </Border.Background>
+                                            </Border>
                                         </ControlTemplate>
                                     </RepeatButton.Template>
                                 </RepeatButton>
@@ -109,10 +143,16 @@
                                 </RepeatButton>
                             </Track.IncreaseRepeatButton>
                             <Track.Thumb>
-                                <Thumb Width="12" Height="12">
+                                <Thumb Width="18" Height="18">
                                     <Thumb.Template>
                                         <ControlTemplate TargetType="Thumb">
-                                            <Ellipse Fill="White" Stroke="{StaticResource Accent}" StrokeThickness="2"/>
+                                            <Grid Background="Transparent">
+                                                <Ellipse Width="10" Height="10" Fill="#F9F4FF">
+                                                    <Ellipse.Effect>
+                                                        <DropShadowEffect BlurRadius="9" ShadowDepth="0" Color="#AD60FF" Opacity=".98"/>
+                                                    </Ellipse.Effect>
+                                                </Ellipse>
+                                            </Grid>
                                         </ControlTemplate>
                                     </Thumb.Template>
                                 </Thumb>
@@ -127,18 +167,18 @@
     <!-- Заголовки в расширенной панели -->
     <Style x:Key="SectionLabel" TargetType="TextBlock">
         <Setter Property="Foreground" Value="{StaticResource TextDim}"/>
-        <Setter Property="FontSize" Value="11"/>
+        <Setter Property="FontSize" Value="13"/>
         <Setter Property="Margin" Value="0,6,0,2"/>
     </Style>
 
     <Style x:Key="HotkeyInput" TargetType="TextBox">
-        <Setter Property="FontSize" Value="11"/>
+        <Setter Property="FontSize" Value="12"/>
         <Setter Property="Foreground" Value="{StaticResource Text}"/>
         <Setter Property="Background" Value="{StaticResource Surface2}"/>
         <Setter Property="CaretBrush" Value="{StaticResource Text}"/>
-        <Setter Property="BorderBrush" Value="{StaticResource Surface2}"/>
-        <Setter Property="Padding" Value="5,4"/>
-        <Setter Property="Height" Value="26"/>
+        <Setter Property="BorderBrush" Value="#454761"/>
+        <Setter Property="Padding" Value="8,4"/>
+        <Setter Property="Height" Value="31"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Style.Triggers>
             <Trigger Property="IsKeyboardFocused" Value="True">

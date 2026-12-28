@@ -1,332 +1,248 @@
-using System;
+using SoundDock.Services;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Media;
-using WpfControl = System.Windows.Controls.Control;
-using WpfColor = System.Windows.Media.Color;
-using WpfPoint = System.Windows.Point;
+using System.Windows.Media.Imaging;
+using Color = System.Windows.Media.Color;
+using Point = System.Windows.Point;
 
 namespace SoundDock.Controls;
 
-/// <summary>
-/// Segmented spectrum display. Heights follow measured audio bands; colour and
-/// peak markers animate independently, with a bass-driven gradient behind them.
-/// </summary>
-public class SpectrumBar : WpfControl
+public class SpectrumBar : System.Windows.Controls.Control
 {
-    public const int Columns = 32;
+    public const int Columns = 44;
+    private const double Floor = .012;
+    private const int PaddingX = 16;
+    private const int PaddingTop = 64;
+    private readonly double[] _shown = new double[Columns];
+    private readonly double[] _light = new double[Columns];
+    private readonly LinearGradientBrush[] Lines = new LinearGradientBrush[Columns];
+    private static readonly double[,] Weights = new double[Columns, Columns];
+    private long _stamp;
+    private WriteableBitmap? _field;
+    private int[] _pixels = [];
+    private Color[] _colors = [];
+    private double[,] _vertical = new double[0, 0];
 
-    private const int Segments = 12;
-    private const int PaletteSteps = 32;
-    private const double DefaultHeight = 72;
-    private const double BassGate = 0.48;
-    private const double BassFull = 0.80;
-    private const double PeakHoldSeconds = 0.10;
-    private const double AttackSeconds = 0.035;
-    private const double ReleaseSeconds = 0.20;
-    private const double TopKnee = 0.78;
+    private Color Hue(double t)
+    {
+        var colors = _palette;
+        double position = Math.Clamp(t, 0, 1) * (colors.Length - 1);
+        int k = Math.Min((int)position, colors.Length - 2);
+        // Monotone cubic interpolation in sRGB keeps the slope continuous at each stop.
+        double u = position - k;
+        var left = colors[Math.Max(0, k - 1)];
+        var right = colors[Math.Min(colors.Length - 1, k + 2)];
+        static double Slope(double a, double b) => a * b <= 0 ? 0 : 2 * a * b / (a + b);
+        byte Blend(int a, int b, int c, int d)
+        {
+            double start = Slope(b - a, c - b);
+            double end = Slope(c - b, d - c);
+            double value = b + (c - b) * u * u * (3 - 2 * u)
+                + u * (1 - u) * ((1 - u) * start - u * end);
+            return (byte)Math.Round(value);
+        }
+        var from = colors[k];
+        var to = colors[k + 1];
+        return Color.FromRgb(Blend(left.R, from.R, to.R, right.R),
+            Blend(left.G, from.G, to.G, right.G), Blend(left.B, from.B, to.B, right.B));
+    }
 
-    private static readonly SolidColorBrush[,] ActiveBrushes = new SolidColorBrush[Columns, PaletteSteps + 1];
-    private static readonly LinearGradientBrush[,] GlowBrushes = new LinearGradientBrush[Columns, 5];
+    private SpectrumStyle _style = SpectrumStyle.Presets[0];
+    private Color[] _palette = [];
+    private bool _refreshColors;
 
-    // Style switch for A/B comparison: false = variant A (clean background, no glow).
-    private const bool GlowEnabled = true;
-    private static readonly LinearGradientBrush[] TintBrushes = new LinearGradientBrush[5];
-
-    // Static background is deliberately dark. Only the measured bass can light it.
-    private static readonly LinearGradientBrush PanelBackground = FrozenGradient(
-        new GradientStop(WpfColor.FromRgb(0x18, 0x17, 0x20), 0),
-        new GradientStop(WpfColor.FromRgb(0x1E, 0x1A, 0x27), 1));
-
-    private readonly double[] _levels = new double[Columns];
-    private readonly double[] _peaks = new double[Columns];
-    private readonly double[] _peakHold = new double[Columns];
-    private long _lastFrameTimestamp;
-    private double _rawBass;
-    private double _bassEnvelope;
-    private double _bassBaseline;
-    private double _bassPulse;
-    private double _wavePhase;
+    public void ApplyStyle(SpectrumStyle style)
+    {
+        _style = style;
+        // Adjust stops before interpolation so crossing channel values cannot create extra color peaks.
+        _palette = style.Palette().Select(style.AdjustSaturation).ToArray();
+        for (int i = 0; i < Columns; i++)
+        {
+            var color = Hue((double)i / (Columns - 1));
+            float gain = (style.Brightness - 100) / 100f;
+            gain -= style.EdgeDim / 100f * (float)Smooth((i - 32) / 11.0);
+            color += (Colors.White - color) * Math.Max(0, gain);
+            var tip = color + (Colors.White - color) * (style.Highlight / 100f);
+            var brush = new LinearGradientBrush(tip, color, 90);
+            if (style.EdgeDim > 0 && style.Highlight > 55)
+                brush.GradientStops.Insert(1, new GradientStop(color + (Colors.White - color) * .32f, .20));
+            brush.Opacity = Math.Clamp(1 + gain, 0, 1);
+            brush.Freeze();
+            Lines[i] = brush;
+        }
+        _refreshColors = true;
+        InvalidateVisual();
+    }
 
     static SpectrumBar()
     {
-        for (int column = 0; column < Columns; column++)
+        for (int i = 0; i < Columns; i++)
         {
-            // Centre: yellow-green; outward: orange, red, magenta and violet.
-            double fromCentre = Math.Abs(2 * (column + 0.5) / Columns - 1);
-            double hue = (70 - 145 * fromCentre + 360) % 360;
-            WpfColor led = Hsv(hue, 0.85, 1);
-
-            for (int step = 0; step <= PaletteSteps; step++)
+            // Normalize at the ends too, where there are fewer neighbours.
+            double total = 0;
+            for (int j = 0; j < Columns; j++)
             {
-                double energy = step / (double)PaletteSteps;
-                // Narrow value range keeps filled cells at a uniform LED brightness.
-                ActiveBrushes[column, step] = FrozenSolid(Hsv(hue, 0.85, 0.58 + 0.34 * energy));
+                double d = (i - j) / 4.5;
+                total += Weights[i, j] = Math.Exp(-.5 * d * d);
             }
-
-            // Single soft glow layer per column: it starts fully transparent exactly at
-            // the lit top edge, peaks mid-column, halves in the bottom quarter and fades
-            // to zero at the panel floor, so the wave crest is made of segments only and
-            // columns never merge into a solid bar.
-            WpfColor glow = Hsv(hue, 0.80, 1);
-            for (int level = 0; level < GlowBrushes.GetLength(1); level++)
-            {
-                double alpha = 0.10 + 0.08 * (level / 4.0); // 10..18 % peak glow
-                GlowBrushes[column, level] = FrozenGradient(
-                    new GradientStop(WpfColor.FromArgb(0, glow.R, glow.G, glow.B), 0),
-                    new GradientStop(WpfColor.FromArgb(ByteFrom(255 * alpha * 0.85), glow.R, glow.G, glow.B), 0.22),
-                    new GradientStop(WpfColor.FromArgb(ByteFrom(255 * alpha), glow.R, glow.G, glow.B), 0.52),
-                    new GradientStop(WpfColor.FromArgb(ByteFrom(255 * alpha * 0.6), glow.R, glow.G, glow.B), 0.75),
-                    new GradientStop(WpfColor.FromArgb(0, glow.R, glow.G, glow.B), 1));
-            }
-        }
-
-        // Soft colour tint behind the columns: one gradient, fading towards the top.
-        for (int level = 0; level < TintBrushes.Length; level++)
-        {
-            double alpha = 0.05 + 0.11 * (level / 4.0);
-            TintBrushes[level] = FrozenGradient(
-                new GradientStop(WpfColor.FromArgb(0, 0x8A, 0x5C, 0xE8), 0),
-                new GradientStop(WpfColor.FromArgb(ByteFrom(255 * alpha), 0x8A, 0x5C, 0xE8), 1));
+            for (int j = 0; j < Columns; j++) Weights[i, j] /= total;
         }
     }
 
     public SpectrumBar()
     {
-        Height = DefaultHeight;
-        Focusable = false;
-        SnapsToDevicePixels = true;
+        ApplyStyle(_style);
+        SnapsToDevicePixels = false;
+        RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.Linear);
     }
 
-    /// <summary>Absolute bass energy before any visual scaling, in the range [0, 1].</summary>
-    public void SetRawBass(float rawBass) => _rawBass = ClampLevel(rawBass);
-
-    /// <summary>Discard visual history when the monitor is hidden or explicitly stopped.</summary>
-    public void Reset()
-    {
-        Array.Clear(_levels);
-        Array.Clear(_peaks);
-        Array.Clear(_peakHold);
-        _lastFrameTimestamp = 0;
-        _rawBass = _bassEnvelope = _bassBaseline = _bassPulse = _wavePhase = 0;
-        InvalidateVisual();
-    }
-
-    /// <summary>Measured band levels, [0, 1], ordered from bass to treble. Call on the UI thread.</summary>
-    public void SetLevels(ReadOnlySpan<float> levels)
+    public void SetLevels(ReadOnlySpan<float> levels, float bass = 0)
     {
         long now = Stopwatch.GetTimestamp();
-        double dt = _lastFrameTimestamp == 0
-            ? 1.0 / 30
-            : Stopwatch.GetElapsedTime(_lastFrameTimestamp, now).TotalSeconds;
-        _lastFrameTimestamp = now;
-        dt = Math.Clamp(dt, 0, 0.25);
-
-        double maxLevel = 0;
+        double dt = _stamp == 0 ? .016 : Math.Min(.05, Stopwatch.GetElapsedTime(_stamp, now).TotalSeconds);
+        _stamp = now;
+        double rise = 1 - Math.Exp(-dt / .008);
+        double fall = 1 - Math.Exp(-dt / .18);
+        double drift = 1 - Math.Exp(-dt / .25);
+        bool changed = false;
         for (int i = 0; i < Columns; i++)
         {
-            double target = i < levels.Length ? ClampLevel(levels[i]) : 0;
-            // Time-based damping: quick rise, slow fall, independent of frame rate.
-            _levels[i] = Approach(_levels[i], target, dt, AttackSeconds, ReleaseSeconds);
-            // Soft knee above 78 % keeps saturated columns from slamming into the top.
-            if (_levels[i] > TopKnee)
-                _levels[i] = TopKnee + (1 - TopKnee) * (1 - Math.Exp(-(_levels[i] - TopKnee) / (1 - TopKnee)));
-            if (target == 0 && _levels[i] < 0.003)
-                _levels[i] = 0;
-
-            if (_levels[i] >= _peaks[i])
-            {
-                _peaks[i] = _levels[i];
-                _peakHold[i] = PeakHoldSeconds;
-            }
-            else
-            {
-                _peakHold[i] = Math.Max(0, _peakHold[i] - dt);
-                if (_peakHold[i] == 0)
-                    _peaks[i] = Math.Max(_levels[i], _peaks[i] - dt * 2.7);
-            }
-
-            maxLevel = Math.Max(maxLevel, _levels[i]);
+            double target = i < levels.Length && float.IsFinite(levels[i]) ? Math.Clamp(levels[i], 0, 1) : 0;
+            double old = _shown[i];
+            double next = old + (target - old) * (target > old ? rise : fall);
+            _shown[i] = next < Floor && target < Floor ? 0 : next;
+            changed |= old != _shown[i];
         }
+        for (int i = 0; i < Columns; i++)
+        {
+            double power = 0;
+            for (int j = 0; j < Columns; j++) power += Weights[i, j] * _shown[j] * _shown[j];
+            double old = _light[i];
+            double next = old + (Math.Sqrt(power) - old) * drift;
+            _light[i] = next < .002 && power == 0 ? 0 : next;
+            changed |= old != _light[i];
+        }
+        if (changed) InvalidateVisual();
+    }
 
-        // Real bass drives both the sustained envelope and the faster attack pulse.
-        // Full visual brightness is reached before digital full scale; quiet notes
-        // below the gate remain dark and never trigger the glow.
-        double bassTarget = Math.Clamp((_rawBass - BassGate) / (BassFull - BassGate), 0, 1);
-        bassTarget = bassTarget * bassTarget * (3 - 2 * bassTarget);
-        double transient = Math.Clamp((bassTarget - _bassBaseline) * 1.8, 0, 1);
-        _bassBaseline = Approach(_bassBaseline, bassTarget, dt, 0.28, 0.45);
-        _bassPulse = Math.Max(transient, _bassPulse * Math.Exp(-dt / 0.16));
-        _bassEnvelope = Approach(_bassEnvelope, bassTarget, dt, 0.045, 0.18);
-
-        if (bassTarget == 0 && _bassEnvelope < 0.004)
-            _bassEnvelope = 0;
-        if (_bassPulse < 0.004)
-            _bassPulse = 0;
-
-        // A travelling brightness wave remains visible on saturated columns.
-        // Its speed and depth depend on actual audio energy; it changes no heights.
-        if (maxLevel > 0.005)
-            _wavePhase = (_wavePhase + dt * (3.0 + 2.8 * maxLevel + 4.0 * _bassPulse)) % Math.Tau;
-
+    public void Reset()
+    {
+        Array.Clear(_shown);
+        Array.Clear(_light);
+        _stamp = 0;
         InvalidateVisual();
+    }
+
+    private static double Smooth(double t)
+    {
+        t = Math.Clamp(t, 0, 1);
+        return t * t * (3 - 2 * t);
+    }
+
+    private static double Sample(double[] values, double position)
+    {
+        position = Math.Clamp(position, 0, Columns - 1);
+        int i = Math.Min((int)position, Columns - 2);
+        return values[i] + (values[i + 1] - values[i]) * (position - i);
+    }
+
+    // One continuous translucent field. The broad wash and the narrow ribbon
+    // share a palette, but only the ribbon follows individual transients.
+    private void DrawLight(DrawingContext dc, double pitch, double baseline)
+    {
+        double width = ActualWidth + 2 * PaddingX;
+        double height = ActualHeight + PaddingTop + 12;
+        int w = (int)Math.Ceiling(width / 2);
+        int h = (int)Math.Ceiling(height / 2);
+        if (_field == null || _field.PixelWidth != w || _field.PixelHeight != h)
+        {
+            _field = new WriteableBitmap(w, h, 96, 96, PixelFormats.Pbgra32, null);
+            _pixels = new int[w * h];
+            _vertical = new double[Columns, h];
+            _colors = new Color[w];
+            _refreshColors = true;
+        }
+        if (_refreshColors)
+        {
+            _refreshColors = false;
+            for (int x = 0; x < w; x++)
+                _colors[x] = Hue(((x + .5) * width / w - PaddingX - 4 - pitch / 2) / (pitch * (Columns - 1)));
+        }
+        // Factor the Gaussian into two axes so each bar profile is evaluated once.
+        double radius = _style.Radius / 100.0;
+        double variance = 295 * radius * radius;
+        int reach = (int)Math.Ceiling(6 * radius);
+        Span<double> horizontal = stackalloc double[Columns];
+        for (int j = 0; j < Columns; j++)
+        {
+            double strength = Smooth(_shown[j] / .22);
+            double barHeight = _shown[j] * (baseline - 9);
+            for (int y = 0; y < h; y++)
+            {
+                double above = baseline + PaddingTop - (y + .5) * height / h;
+                double dy = Math.Max(0, Math.Max(-above, above - barHeight));
+                _vertical[j, y] = strength * Math.Exp(-dy * dy / variance);
+            }
+        }
+        for (int x = 0; x < w; x++)
+        {
+            double u = (x + .5) * width / w;
+            double edge = Math.Min(u, width - u);
+            double column = (u - PaddingX - 4) / pitch - .5;
+            double energy = Sample(_light, column);
+            // Keep the ribbon at full strength over the outer bars. Feather the sky separately.
+            double margin = PaddingX + 4 + pitch / 2;
+            double spread = (35 + 38 * energy) * _style.Height / 100;
+            double outside = Smooth(edge / margin);
+            double inside = Smooth((edge - margin) / 48);
+            double wash = _style.Background / 100.0 * .40 * Math.Sqrt(energy) * outside * (.54 + .46 * inside);
+            double ribbon = _style.Glow / 100.0 * .44 * outside;
+
+            int first = Math.Max(0, (int)column - reach);
+            int last = Math.Min(Columns - 1, (int)column + reach);
+            for (int j = first; j <= last; j++)
+            {
+                double dx = (column - j) * pitch;
+                horizontal[j] = Math.Exp(-dx * dx / variance);
+            }
+            var c = _colors[x];
+            for (int y = 0; y < h; y++)
+            {
+                double v = (y + .5) * height / h;
+                double above = baseline + PaddingTop - v;
+                double d = (above - 12 - 34 * energy * _style.Height / 100) / spread;
+                double density = 0;
+                for (int j = first; j <= last; j++) density += horizontal[j] * _vertical[j, y];
+                double glow = wash * Math.Exp(-.5 * d * d);
+                double near = ribbon * (1 - Math.Exp(-density * .52));
+                double fade = Smooth(v / 43) * Smooth((height - v) / 32);
+                int a = (int)Math.Round(255 * fade * (glow + near * (1 - glow)));
+                _pixels[y * w + x] = (a << 24) | (a * c.R / 255 << 16) | (a * c.G / 255 << 8) | (a * c.B / 255);
+            }
+        }
+        _field.WritePixels(new Int32Rect(0, 0, w, h), _pixels, w * 4, 0);
+        dc.DrawImage(_field, new Rect(-PaddingX, -PaddingTop, width, height));
     }
 
     protected override void OnRender(DrawingContext dc)
     {
-        double width = ActualWidth;
-        double height = ActualHeight;
-        if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
-            return;
-
-        double corner = Math.Min(6, Math.Min(width, height) / 2);
-        var bounds = new Rect(0, 0, width, height);
-        var clip = new RectangleGeometry(bounds, corner, corner);
-        dc.PushClip(clip);
-
-        dc.DrawRectangle(PanelBackground, null, bounds);
-
-        // Breathing room: a few pixels of air on the left, right and bottom edges.
-        double padX = 6;
-        double padTop = Math.Min(4.5, Math.Max(3.5, height * 0.06));
-        double padBottom = 6;
-        double pitchX = (width - 2 * padX) / Columns;
-        double pitchY = (height - padTop - padBottom) / Segments;
-        double gapX = Math.Min(2.4, pitchX * 0.26);
-        double gapY = Math.Min(1.7, pitchY * 0.31);
-        double cellWidth = pitchX - gapX;
-        double cellHeight = pitchY - gapY;
-        double rounding = Math.Min(1.4, Math.Min(cellWidth, cellHeight) / 2);
-        double bottom = height - padBottom;
-
-        // Layer 1: soft colour tint behind the columns, one gradient fading upward.
-        double tintLevel = _bassEnvelope * 0.6 + _bassPulse * 0.4;
-        if (tintLevel > 0.01)
+        if (ActualHeight < 20 || ActualWidth < Columns) return;
+        long perfStart = Stopwatch.GetTimestamp();
+        double pitch = (ActualWidth - 8) / Columns;
+        double width = pitch * .56;
+        double baseline = ActualHeight - 14;
+        DrawLight(dc, pitch, baseline);
+        for (int i = 0; i < Columns; i++)
         {
-            int tintIndex = (int)Math.Round(tintLevel * (TintBrushes.Length - 1));
-            dc.DrawRectangle(TintBrushes[tintIndex], null, bounds);
+            double level = _shown[i];
+            if (level <= Floor) continue;
+            double x = 4 + (i + .5) * pitch - width / 2;
+            double height = Math.Max(width, level * (baseline - 9));
+            if (level < .09) dc.PushOpacity((level - Floor) / (.09 - Floor));
+            dc.DrawRoundedRectangle(Lines[i], null, new Rect(x, baseline - height, width, height), width / 2, width / 2);
+            if (level < .09) dc.Pop();
         }
-
-        // Layer 2: single soft glow per column, drawn under the segments. The glow
-        // starts fully transparent exactly at the lit top edge and never rises above
-        // it, so the wave crest is made of segments only and no rectangle edge is
-        // distinguishable inside the glow.
-        for (int column = 0; GlowEnabled && column < Columns; column++)
-        {
-            double level = _levels[column];
-            if (level < 0.02)
-                continue;
-            double x = padX + column * pitchX + gapX / 2;
-            double glowHeight = level * Segments * pitchY;
-            int glowIndex = (int)Math.Round(Math.Clamp(level * 1.25, 0, 1) * (GlowBrushes.GetLength(1) - 1));
-            // Quiet columns fade their glow with the signal, like the bottom cells.
-            double glowFade = Math.Min(1.0, level / 0.10);
-            glowFade = glowFade * glowFade * (3 - 2 * glowFade);
-            var glowRect = new Rect(x - gapX * 0.5, bottom - glowHeight, cellWidth + gapX, glowHeight);
-            if (glowFade < 1)
-            {
-                dc.PushOpacity(glowFade);
-                dc.DrawRectangle(GlowBrushes[column, glowIndex], null, glowRect);
-                dc.Pop();
-            }
-            else
-                dc.DrawRectangle(GlowBrushes[column, glowIndex], null, glowRect);
-        }
-
-        // Layer 3: the active LED segments. Empty cells are not drawn at all.
-        for (int column = 0; column < Columns; column++)
-        {
-            double x = padX + column * pitchX + gapX / 2;
-            double level = _levels[column];
-            double litCount = level * Segments;
-            double waveDepth = 0.10 + 0.24 * level + 0.08 * _bassPulse;
-            // Hold the peak as a dim LED in the same grid and colour as the column.
-            // Suppress it when it would overlap an illuminated segment.
-            double peak = _peaks[column];
-            int peakCell = Math.Clamp((int)Math.Ceiling(peak * Segments) - 1, 0, Segments - 1);
-            bool showPeak = peak > 0.035 && peakCell >= Math.Ceiling(litCount) && peak - level > 0.025;
-            // On quiet columns the bottom cell fades with the signal and disappears
-            // completely instead of leaving a dotted row along the panel floor.
-            double bottomFade = Math.Min(1.0, level / 0.10);
-            bottomFade = bottomFade * bottomFade * (3 - 2 * bottomFade);
-
-            for (int segment = 0; segment < Segments; segment++)
-            {
-                double y = bottom - (segment + 1) * pitchY + gapY / 2;
-                var cell = new Rect(x, y, cellWidth, cellHeight);
-                double portion = Math.Clamp(litCount - segment, 0, 1);
-                if (portion < 0.035)
-                {
-                    if (showPeak && segment == peakCell)
-                        dc.DrawRoundedRectangle(ActiveBrushes[column, PaletteIndex(0.45)], null, cell, rounding, rounding);
-                    continue;
-                }
-
-                double wave = 0.5 + 0.5 * Math.Sin(_wavePhase - column * 0.44 + segment * 0.16);
-                double shine = 1 - waveDepth * (1 - wave);
-                double brightness = portion * (0.86 + 0.14 * (segment + 1) / Segments) * shine;
-                if (segment == 0 && bottomFade < 1)
-                {
-                    dc.PushOpacity(bottomFade);
-                    dc.DrawRoundedRectangle(ActiveBrushes[column, PaletteIndex(brightness)], null, cell, rounding, rounding);
-                    dc.Pop();
-                }
-                else
-                    dc.DrawRoundedRectangle(ActiveBrushes[column, PaletteIndex(brightness)], null, cell, rounding, rounding);
-            }
-        }
-
-        dc.Pop();
-    }
-
-    private static double ClampLevel(float value) =>
-        float.IsFinite(value) ? Math.Clamp(value, 0, 1) : 0;
-
-    private static double Approach(double current, double target, double dt, double attack, double release)
-    {
-        double tau = target > current ? attack : release;
-        return target + (current - target) * Math.Exp(-dt / tau);
-    }
-
-    private static int PaletteIndex(double value) =>
-        Math.Clamp((int)Math.Round(value * PaletteSteps), 0, PaletteSteps);
-
-    private static byte ByteFrom(double value) => (byte)Math.Round(Math.Clamp(value, 0, 255));
-
-    private static SolidColorBrush FrozenSolid(WpfColor color)
-    {
-        var brush = new SolidColorBrush(color);
-        brush.Freeze();
-        return brush;
-    }
-
-    private static LinearGradientBrush FrozenGradient(params GradientStop[] stops)
-    {
-        var brush = new LinearGradientBrush
-        {
-            StartPoint = new WpfPoint(0, 0),
-            EndPoint = new WpfPoint(0, 1)
-        };
-        foreach (var stop in stops)
-            brush.GradientStops.Add(stop);
-        brush.Freeze();
-        return brush;
-    }
-
-    private static WpfColor Hsv(double h, double s, double v)
-    {
-        double chroma = v * s;
-        double x = chroma * (1 - Math.Abs(h / 60 % 2 - 1));
-        double m = v - chroma;
-        (double r, double g, double b) = h switch
-        {
-            < 60 => (chroma, x, 0d),
-            < 120 => (x, chroma, 0d),
-            < 180 => (0d, chroma, x),
-            < 240 => (0d, x, chroma),
-            < 300 => (x, 0d, chroma),
-            _ => (chroma, 0d, x)
-        };
-        return WpfColor.FromRgb(ByteFrom((r + m) * 255), ByteFrom((g + m) * 255), ByteFrom((b + m) * 255));
+        PerfLog.Render(perfStart, Stopwatch.GetTimestamp());
     }
 }
