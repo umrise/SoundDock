@@ -28,7 +28,8 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _scrubTimer;
     private readonly SpectrumService _spectrumService;
     private bool _spectrumSystemWide;
-    private readonly DispatcherTimer _spectrumTimer;
+    private readonly SpectrumClock _spectrumTimer;
+    private readonly SpectrumTiming _timing = new();
     private readonly DispatcherTimer _updateTimer;
     private readonly CancellationTokenSource _updateCancellation = new();
     private UpdateInfo? _availableUpdate;
@@ -64,33 +65,31 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        BrandLine.Loaded += (_, _) => BrandLine.Height = 2 / VisualTreeHelper.GetDpi(BrandLine).DpiScaleY;
-        DpiChanged += (_, e) => BrandLine.Height = 2 / e.NewDpi.DpiScaleY;
         _settings = SettingsService.Load();
+        SettingsService.TrySetPriority(_settings.WindowsPriority, out _);
         Spectrum.ApplyStyle(_settings.Appearance);
         _output = new OutputService(null);
         _mic = new MicService(null);
         _media = new MediaService();
         _hotkeys = new HotkeyService();
 
-        _micTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        _micTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(100) };
         _micTimer.Tick += (_, _) => UpdateMicLevel();
-        _mediaTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _mediaTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(250) };
         _mediaTimer.Tick += (_, _) => UpdateMediaPosition();
-        _seekTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+        _seekTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(180) };
         _seekTimer.Tick += async (_, _) => await CommitSeekAsync();
-        _scrubTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+        _scrubTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(350) };
         _scrubTimer.Tick += (_, _) => ScrubTick();
         _spectrumService = new SpectrumService(_output);
-        _spectrumTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-        _spectrumTimer.Tick += (_, _) =>
+        Spectrum.Timing = _timing;
+        _spectrumTimer = new SpectrumClock(Dispatcher, _settings.SpectrumFps, _settings.VisualizerPriority, () =>
         {
-            long perfStart = Stopwatch.GetTimestamp();
             _spectrumService.GetBands(_bandBuffer);
+            _timing.Tick(_spectrumService.FrameTimestamp);
             Spectrum.SetLevels(_bandBuffer, _spectrumService.RawBass);
             UpdateSpectrumStatus();
-            PerfLog.Tick(perfStart, Stopwatch.GetTimestamp());
-        };
+        });
 
         _output.StateChanged += QueueAudioRefresh;
         _mic.StateChanged += QueueAudioRefresh;
@@ -99,7 +98,6 @@ public partial class MainWindow : Window
         _media.StateChanged += QueueMediaRefresh;
         _media.ThumbnailChanged += QueueCover;
         _hotkeys.HotkeyPressed += OnHotkey;
-        IsVisibleChanged += (_, _) => PerfLog.Visible(IsVisible);
 
         FillDevices();
         UpdateOutputUi();
@@ -227,13 +225,16 @@ public partial class MainWindow : Window
         FillAudioCombo(MicDevCombo, microphones, _mic.DeviceId);
     });
 
-    private static void FillAudioCombo(System.Windows.Controls.ComboBox combo,
+    private void FillAudioCombo(System.Windows.Controls.ComboBox combo,
         List<AudioDeviceItem> devices, string currentId)
     {
         var items = devices.Select(d => new SelectionItem(d.Id, d.Name)).ToList();
         SetComboSelection(combo, items, currentId);
         combo.IsEnabled = items.Count > 0;
-        combo.ToolTip = devices.FirstOrDefault(d => d.Id == currentId)?.Name ?? "Нет активного устройства";
+        var current = devices.FirstOrDefault(d => d.Id == currentId)?.Name ?? "Нет активного устройства";
+        combo.ToolTip = combo == OutDevCombo
+            ? $"Выберите устройство воспроизведения по умолчанию в Windows. Сейчас — {current}"
+            : $"Выберите микрофон по умолчанию в Windows. Сейчас — {current}";
     }
 
     private static void SetComboSelection(System.Windows.Controls.ComboBox combo,
@@ -318,7 +319,7 @@ public partial class MainWindow : Window
 
     private void MicBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (!Updating && _mic.IsAvailable) _mic.ToggleMute();
+        if (!Updating && _mic.IsAvailable) _mic.ToggleMicrophone();
     }
 
     private void SensSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -357,11 +358,12 @@ public partial class MainWindow : Window
         if (IsVisible)
         {
             _spectrumService.Rebind();
-            if (!_spectrumTimer.IsEnabled) _spectrumTimer.Start();
+            _spectrumTimer.Start();
         }
         else
         {
             _spectrumTimer.Stop();
+            _timing.Pause();
             _spectrumService.Stop();
             Array.Clear(_bandBuffer);
             Spectrum.Reset();
@@ -394,7 +396,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            System.Windows.Clipboard.SetText(_spectrumService.GetDiagnostics());
+            System.Windows.Clipboard.SetText(_spectrumService.GetDiagnostics() + Environment.NewLine + _timing.Report(_spectrumTimer.Fps, _spectrumTimer.Priority));
             _diagnosticsCopiedUntil = Environment.TickCount64 + 2200;
             SpectrumDiagnosticsLabel.Text = "Скопировано";
         }
@@ -439,9 +441,9 @@ public partial class MainWindow : Window
             SetComboSelection(MediaSessionCombo, items, preference ?? "");
         });
 
-        // Автоматический режим: спектр привязан к липкому источнику (гасит flip-flop SMTC).
+        // Автоматический режим: спектр привязан к приложению текущей медиасессии.
         if (!_spectrumSystemWide)
-            _spectrumService.ProcessAumid = _media.CaptureSourceAumid;
+            _spectrumService.ProcessAumid = _media.CurrentSourceAppUserModelId;
         UpdateMediaPosition();
     }
 
@@ -465,13 +467,6 @@ public partial class MainWindow : Window
     }
 
     private void UpdateMediaPosition()
-    {
-        long perfStart = Stopwatch.GetTimestamp();
-        try { UpdateMediaPositionCore(); }
-        finally { PerfLog.Media(perfStart, Stopwatch.GetTimestamp()); }
-    }
-
-    private void UpdateMediaPositionCore()
     {
         if (!IsVisible || !_media.HasSession) return;
         if (!_media.HasTimeline)
@@ -823,7 +818,7 @@ public partial class MainWindow : Window
     {
         if (_appearance == null)
         {
-            _appearance = new AppearanceWindow(_settings, Spectrum) { Owner = this };
+            _appearance = new AppearanceWindow(_settings, Spectrum, _spectrumTimer.Configure) { Owner = this, Left = Left, Top = Top };
             _appearance.Closed += (_, _) => _appearance = null;
             _appearance.Show();
         }
@@ -985,7 +980,7 @@ public partial class MainWindow : Window
     private void OnHotkey(uint id)
     {
         if (_disposed) return;
-        if ((int)id == _micHotkeyId && _mic.IsAvailable) _mic.ToggleMute();
+        if ((int)id == _micHotkeyId && _mic.IsAvailable) _mic.ToggleMicrophone();
         else if ((int)id == _muteHotkeyId && _output.IsAvailable) _output.ToggleMute();
     }
 
@@ -1200,7 +1195,8 @@ public partial class MainWindow : Window
         _micTimer.Stop();
         _mediaTimer.Stop();
         _seekTimer.Stop();
-        _spectrumTimer.Stop();
+        _scrubTimer.Stop();
+        _spectrumTimer.Dispose();
         _updateTimer.Stop();
         _updateCancellation.Cancel();
         _hotkeys.Dispose();

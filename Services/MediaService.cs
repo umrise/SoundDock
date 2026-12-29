@@ -25,8 +25,6 @@ public sealed class MediaService : IDisposable
     private bool _initializing;
     private bool _disposed;
     private long _metadataRequest;
-    private readonly SourceSelector _sourceSelector = new();
-    private string? _captureAumid;
 
     // Успех TryChangePlaybackPositionAsync проверяется по фактической позиции
     // таймлайна. Позиция в SMTC-кэше обновляется с задержкой (мгновенные
@@ -49,13 +47,6 @@ public sealed class MediaService : IDisposable
     public bool HasSession => _session != null;
     /// <summary>AUMID выбранной медиасессии (или текущей playing) — для привязки per-process захвата спектра.</summary>
     public string? CurrentSourceAppUserModelId => _session?.SourceAppUserModelId;
-    /// <summary>
-    /// AUMID для per-process захвата спектра: ручная сессия пользователя, иначе липкий
-    /// автоматический выбор (SourceSelector). Липкость гасит flip-flop «текущей»
-    /// SMTC-сессии между плеерами: короткое переключение внимания системы не
-    /// переподключает захват, поэтому спектр не замерзает на молчащем процессе.
-    /// </summary>
-    public string? CaptureSourceAumid => _captureAumid;
     public string? Title => _properties?.Title;
     public string? Artist => _properties?.Artist;
     public bool IsPlaying => _playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
@@ -130,12 +121,6 @@ public sealed class MediaService : IDisposable
     {
         if (_disposed) return;
         SelectedSessionId = string.IsNullOrEmpty(id) ? null : id;
-        if (SelectedSessionId != null)
-        {
-            // Ручной выбор становится закреплённым источником захвата.
-            var prior = _sessions.FirstOrDefault(entry => entry.Item.Id == SelectedSessionId);
-            if (prior.Item != null) _sourceSelector.SetSticky(prior.Session.SourceAppUserModelId);
-        }
         RefreshSessions();
     }
 
@@ -189,11 +174,6 @@ public sealed class MediaService : IDisposable
                     GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing);
             if (target < 0 && _sessions.Count > 0) target = 0;
 
-            // Источник захвата: ручная сессия или липкий автоматический выбор.
-            _captureAumid = SelectedSessionId != null && target >= 0 && _sessions[target].Item.Id == SelectedSessionId
-                ? _sessions[target].Session.SourceAppUserModelId
-                : SelectCaptureSource(current);
-
             if (target < 0) SwitchSession(null, null);
             else SwitchSession(_sessions[target].Session, _sessions[target].Item.Id);
         }
@@ -202,21 +182,9 @@ public sealed class MediaService : IDisposable
             Trace.WriteLine(ex);
             _sessions.Clear();
             SelectedSessionId = null;
-            _captureAumid = null;
             SwitchSession(null, null);
         }
         StateChanged?.Invoke();
-    }
-
-    /// <summary>Липкий выбор источника захвата по снимку сессий SMTC.</summary>
-    private string? SelectCaptureSource(GlobalSystemMediaTransportControlsSession? current)
-    {
-        var candidates = _sessions.Select(entry => new SourceCandidate(
-            entry.Session.SourceAppUserModelId ?? "",
-            entry.Item.Name,
-            ReadPlayback(entry.Session)?.PlaybackStatus ==
-                GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)).ToList();
-        return _sourceSelector.Select(candidates, Stopwatch.GetTimestamp(), current?.SourceAppUserModelId);
     }
 
     private static string FriendlyName(string source)

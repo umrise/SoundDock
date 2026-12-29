@@ -10,6 +10,7 @@ namespace SoundDock.Controls;
 
 public class SpectrumBar : System.Windows.Controls.Control
 {
+    internal SpectrumTiming? Timing { get; set; }
     public const int Columns = 44;
     private const double Floor = .012;
     private const int PaddingX = 16;
@@ -102,13 +103,13 @@ public class SpectrumBar : System.Windows.Controls.Control
         long now = Stopwatch.GetTimestamp();
         double dt = _stamp == 0 ? .016 : Math.Min(.05, Stopwatch.GetElapsedTime(_stamp, now).TotalSeconds);
         _stamp = now;
-        double rise = 1 - Math.Exp(-dt / .008);
-        double fall = 1 - Math.Exp(-dt / .18);
-        double drift = 1 - Math.Exp(-dt / .25);
+        double rise = 1 - Math.Exp(-dt / .018);
+        double fall = 1 - Math.Exp(-dt / .135);
+        double drift = 1 - Math.Exp(-dt / .16);
         bool changed = false;
         for (int i = 0; i < Columns; i++)
         {
-            double target = i < levels.Length && float.IsFinite(levels[i]) ? Math.Clamp(levels[i], 0, 1) : 0;
+            double target = i < levels.Length && float.IsFinite(levels[i]) ? Math.Clamp(levels[i] * (_style.Sensitivity / 100f), 0, 1) : 0;
             double old = _shown[i];
             double next = old + (target - old) * (target > old ? rise : fall);
             _shown[i] = next < Floor && target < Floor ? 0 : next;
@@ -123,7 +124,15 @@ public class SpectrumBar : System.Windows.Controls.Control
             _light[i] = next < .002 && power == 0 ? 0 : next;
             changed |= old != _light[i];
         }
-        if (changed) InvalidateVisual();
+        // A still spectrum has no visible frame to present. Do not count
+        // silence as a stalled renderer when the next transient arrives.
+        if (!changed)
+        {
+            Timing?.Idle();
+            return;
+        }
+        Timing?.Requested();
+        InvalidateVisual();
     }
 
     public void Reset()
@@ -228,10 +237,10 @@ public class SpectrumBar : System.Windows.Controls.Control
     protected override void OnRender(DrawingContext dc)
     {
         if (ActualHeight < 20 || ActualWidth < Columns) return;
-        long perfStart = Stopwatch.GetTimestamp();
         double pitch = (ActualWidth - 8) / Columns;
         double width = pitch * .56;
         double baseline = ActualHeight - 14;
+        long started = Stopwatch.GetTimestamp();
         DrawLight(dc, pitch, baseline);
         for (int i = 0; i < Columns; i++)
         {
@@ -243,6 +252,6 @@ public class SpectrumBar : System.Windows.Controls.Control
             dc.DrawRoundedRectangle(Lines[i], null, new Rect(x, baseline - height, width, height), width / 2, width / 2);
             if (level < .09) dc.Pop();
         }
-        PerfLog.Render(perfStart, Stopwatch.GetTimestamp());
+        Timing?.Rendered(started);
     }
 }

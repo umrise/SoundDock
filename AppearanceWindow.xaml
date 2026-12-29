@@ -1,9 +1,22 @@
 <Window x:Class="SoundDock.AppearanceWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:controls="clr-namespace:SoundDock.Controls"
         Title="Оформление визуализатора" Width="484" SizeToContent="Height" ResizeMode="NoResize"
-        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" Background="#121326" Foreground="{StaticResource Text}"
+        WindowStartupLocation="Manual" ShowInTaskbar="False" Background="#121326" Foreground="{StaticResource Text}"
         FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
     <Window.Resources>
+        <Style TargetType="ToolTip">
+            <Setter Property="OverridesDefaultStyle" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToolTip">
+                        <Border Background="#1E1E36" BorderBrush="#615080" BorderThickness="1" CornerRadius="10" Padding="14,11">
+                            <TextBlock Text="{TemplateBinding Content}" Foreground="#F0ECFF" FontSize="13"
+                                       TextWrapping="Wrap" MaxWidth="350" LineHeight="19"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style TargetType="Button">
             <Setter Property="Background" Value="{StaticResource Surface2}"/>
             <Setter Property="Foreground" Value="White"/>
@@ -33,6 +46,14 @@
             <Setter Property="BorderBrush" Value="#40435D"/>
             <Setter Property="Padding" Value="3,5"/>
         </Style>
+        <Style x:Key="SettingChoice" TargetType="ComboBox" BasedOn="{StaticResource DarkCombo}">
+            <Setter Property="ItemTemplate" Value="{x:Null}"/>
+            <Setter Property="ItemContainerStyle" Value="{StaticResource DarkComboItem}"/>
+            <Setter Property="ToolTipService.ShowDuration" Value="45000"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="Margin" Value="0,5,0,0"/>
+            <Setter Property="ToolTip" Value="{Binding SelectedItem.ToolTip, RelativeSource={RelativeSource Self}}"/>
+        </Style>
     </Window.Resources>
     <Grid Margin="20,14,20,16">
         <Grid.RowDefinitions>
@@ -52,12 +73,53 @@
                 <UniformGrid x:Name="Presets" Columns="2"/>
                 <Border x:Name="Gradient" Height="6" CornerRadius="3" Margin="4,12,4,5"/>
                 <UniformGrid x:Name="Points" Columns="5"/>
+                <Grid Margin="3,14,3,3">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="0.62*"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="1.06*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Margin="0,0,5,0">
+                        <TextBlock ToolTipService.ShowDuration="45000" Text="Кадров/с" ToolTip="Плавность визуализатора · частота кадров&#10;&#10;Смотрите на движение верхушек между ударами. Чем чаще обновляется спектр, тем меньше шаг между соседними положениями. Если столбики замирают и резко догоняют ритм, компьютер может пропускать кадры.&#10;&#10;Начните с 60 для экрана 60 Гц или с 90 для быстрого экрана. Повышайте частоту по одной ступени и сравнивайте один и тот же фрагмент трека. Оставьте режим, в котором движение ровнее.&#10;&#10;Эффект виден сразу. «Отмена» вернёт сохранённую частоту." FontSize="12" Foreground="{StaticResource TextDim}"/>
+                        <ComboBox x:Name="FrameRates" Style="{StaticResource SettingChoice}" SelectionChanged="Schedule_Changed">
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="30" ToolTip="30 кадров/с · около 33 мс на кадр&#10;&#10;На быстрых треках шаг между кадрами заметнее всего. Подходит для экономии заряда или работы во время игры. SoundDock реже пересчитывает спектр и свечение.&#10;&#10;Если столбики заметно перескакивают, попробуйте 60. Выбор виден сразу, «Отмена» вернёт сохранённую частоту."/>
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="60" ToolTip="60 кадров/с · около 17 мс на кадр&#10;&#10;Хорошая отправная точка для экрана 60 Гц. На более быстрых мониторах движение может выглядеть менее плавным, зато остаётся больше времени для игры и других программ.&#10;&#10;Если экран поддерживает 90 Гц или выше, попробуйте 90 на том же участке трека. Изменение видно сразу."/>
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="90" ToolTip="90 кадров/с · около 11 мс на кадр&#10;&#10;На быстром экране переходы между ударами могут стать плавнее. По сравнению с 60 кадрами/с SoundDock запрашивает обновления в 1,5 раза чаще. На экране 60 Гц часть кадров вы не увидите.&#10;&#10;Если на громких фрагментах движение замирает, переключитесь на 60 и сравните тот же фрагмент. Выбор действует сразу."/>
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="120" ToolTip="120 кадров/с · около 8,3 мс на кадр&#10;&#10;Попробуйте на экране от 120 Гц. SoundDock запрашивает вдвое больше обновлений, чем при 60 кадрах/с. На загруженном компьютере возможны пропуски кадров, нагрев и более шумная работа вентиляторов.&#10;&#10;Действует сразу. Если плавность ухудшилась или игра начала дёргаться, вернитесь к 90 или 60."/>
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="144" ToolTip="144 кадра/с · около 6,9 мс на кадр&#10;&#10;Самая частая отрисовка спектра. Имеет смысл на экране от 144 Гц, когда компьютер успевает обработать каждый кадр. Если времени не хватает, SoundDock пропускает запоздавшие обновления.&#10;&#10;Действует сразу. При рывках, нагреве или задержках кнопок сравните с 120 и 90. Сохраните самый плавный режим."/>
+                        </ComboBox>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Margin="5,0,5,0">
+                        <TextBlock ToolTipService.ShowDuration="45000" Text="Визуализатор" FontSize="12" Foreground="{StaticResource TextDim}"
+                               ToolTip="Плавность визуализатора · приоритет кадра&#10;&#10;При той же частоте кадров интервалы между ними могут быть разными. Если спектр на мгновение замирает, пока вы двигаете окно или ползунок, попробуйте поднять приоритет обновления спектра.&#10;&#10;«Обычный» ставит кадр на уровень ввода, «Высокий» — на уровень отрисовки, «Максимальный» даёт кадру преимущество перед обоими. При перегрузке могут запаздывать кнопки.&#10;&#10;Меняется сразу внутри SoundDock. Для сравнения оставьте частоту кадров прежней."/>
+                        <ComboBox x:Name="PriorityOptions" Style="{StaticResource SettingChoice}" SelectionChanged="Schedule_Changed">
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="Обычный" Tag="Balanced"
+                                          ToolTip="Обычный · на уровне ввода&#10;&#10;Обновление спектра стоит в одной очереди по важности с мышью и клавиатурой. Отрисовка окна может пройти раньше, поэтому новый кадр иногда появится позже.&#10;&#10;Выберите, если ползунки двигаются с задержкой. Если кнопки работают быстро, а спектр пропускает кадры, попробуйте «Высокий». Эффект виден сразу."/>
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="Высокий" Tag="High"
+                                          ToolTip="Высокий · на уровне отрисовки&#10;&#10;SoundDock ставит обновление спектра на один уровень с отрисовкой окна, выше обработки мыши и клавиатуры. При нагрузке движение может стать ровнее, но перетаскивание окна и ползунков иногда запаздывает.&#10;&#10;Проверьте сразу на быстром участке. Если управление тормозит, выберите «Обычный» или снизьте частоту кадров."/>
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="Максимальный" Tag="Maximum"
+                                          ToolTip="Максимальный · приоритет плавности&#10;&#10;Попробуйте, если на резких ударах столбики на мгновение замирают, а затем перескакивают вперёд. В очереди SoundDock новый кадр спектра проходит раньше ожидающих кликов и отрисовки окна. Это может сделать интервалы между кадрами ровнее.&#10;&#10;Если сам кадр рисуется слишком долго, повышение приоритета не устранит паузы. Попробуйте снизить частоту со 144 до 120 или с 90 до 60. Если запаздывают кнопки или перемотка, выберите «Высокий».&#10;&#10;Эффект виден сразу. Приоритет процесса Windows остаётся прежним."/>
+                        </ComboBox>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" Margin="5,0,0,0">
+                        <TextBlock ToolTipService.ShowDuration="45000" Text="Процесс Windows" FontSize="12" Foreground="{StaticResource TextDim}"
+                               ToolTip="Процесс Windows · плавность под нагрузкой&#10;&#10;Если в обычном режиме спектр движется ровно, а при запуске игры начинает замирать, SoundDock может не хватать времени процессора. Повышение приоритета помогает, когда за процессор конкурируют несколько программ. Оно касается всего SoundDock.&#10;&#10;Начните с «Обычного». Сравните с «Выше обычного» на том же фрагменте трека при той же нагрузке. Если игра или звонок стали прерываться, верните «Обычный».&#10;&#10;Каждую смену подтвердите кнопкой «Применить». Выбор сохранится и после перезапуска."/>
+                        <ComboBox x:Name="WindowsPriorities" Style="{StaticResource SettingChoice}" SelectionChanged="Schedule_Changed">
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="Обычный" Tag="Normal"
+                                          ToolTip="Обычный · стандарт Windows&#10;&#10;SoundDock конкурирует за процессор на общих условиях с другими программами обычного приоритета. Подходит для игр, звонков и записи. Если процессор занят, спектр может обновляться рывками.&#10;&#10;Сначала попробуйте снизить частоту кадров. Если рывки появляются только под нагрузкой, сравните с «Выше обычного». Для смены режима нажмите «Применить»."/>
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="Выше обычного" Tag="AboveNormal"
+                                          ToolTip="Выше обычного · умеренное повышение&#10;&#10;При нехватке процессорного времени Windows может раньше запустить задачи SoundDock. Это может сократить паузы спектра во время игры. Если задержка связана с экраном или отрисовкой, эффект может быть незаметен.&#10;&#10;Следите за плавностью игры, звуком в звонке и откликом других окон. Если они ухудшились, верните «Обычный» и нажмите «Применить».&#10;&#10;Выбор вступает в силу после «Применить» и сохраняется при перезапуске."/>
+                            <ComboBoxItem ToolTipService.ShowDuration="45000" ToolTipService.Placement="Right" Content="Высокий" Tag="High"
+                                          ToolTip="Высокий · наибольший приоритет процесса в SoundDock&#10;&#10;При конкуренции за процессор Windows чаще отдаёт предпочтение задачам SoundDock перед обычными приложениями. Попробуйте кратко, если «Выше обычного» не помог и рывки возникают при высокой загрузке процессора.&#10;&#10;Возможны задержки ввода, рывки в игре и пропуски звука в других программах. Особенно внимательно проверьте звонки и запись. Рост частоты кадров не гарантирован.&#10;&#10;После «Применить» режим сохранится. При ухудшении отклика выберите «Обычный» и снова нажмите «Применить»."/>
+                        </ComboBox>
+                    </StackPanel>
+                </Grid>
                 <StackPanel x:Name="Adjustments" Margin="0,9,0,0"/>
             </StackPanel>
         </ScrollViewer>
         <StackPanel Grid.Row="1">
             <DockPanel x:Name="Naming" Visibility="Collapsed" Margin="0,6,0,0">
-                <Button Content="Добавить" Click="Add_Click" DockPanel.Dock="Right" Margin="6,0,0,0"/>
+                <Button Content="Добавить" ToolTip="Добавить копию палитры с указанным именем. Для записи нажмите «Применить»." Click="Add_Click" DockPanel.Dock="Right" Margin="6,0,0,0"/>
                 <TextBox x:Name="StyleName" MaxLength="40" ToolTip="Название палитры"
                          AutomationProperties.Name="Название палитры" VerticalContentAlignment="Center"/>
             </DockPanel>
@@ -65,9 +127,9 @@
         </StackPanel>
         <DockPanel Grid.Row="2" LastChildFill="False">
             <Button Content="Сохранить как…" Click="SaveAs_Click" x:Name="SaveAs" ToolTip="Добавь палитру и нажми «Применить», чтобы сохранить изменения"/>
-            <Button Content="Применить" x:Name="ApplyButton" DockPanel.Dock="Right" Background="#B988FF" Foreground="#151126"
+            <Button Content="Применить" ToolTip="Сохранить оформление и оба приоритета. Окно останется открытым." x:Name="ApplyButton" DockPanel.Dock="Right" Background="#B988FF" Foreground="#151126"
                     FontWeight="SemiBold" Click="Apply_Click" IsDefault="True"/>
-            <Button Content="Отмена" DockPanel.Dock="Right" Margin="0,0,8,0" Click="Cancel_Click"/>
+            <Button Content="Отмена" ToolTip="Закрыть окно и отменить изменения с последнего применения." DockPanel.Dock="Right" Margin="0,0,8,0" Click="Cancel_Click"/>
         </DockPanel>
     </Grid>
 </Window>

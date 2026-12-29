@@ -186,10 +186,10 @@ internal sealed class SpectrumAnalyzer
             // Make quiet cymbals visible without lifting silent bands.
             double position = b / (BandCount - 1.0);
             double tilt = 6 * position + 13 * position * position;
-            float level = MapPower(_bandPowers[b], -68 - .65 * tilt, -6 - tilt);
+            float level = MapPower(_bandPowers[b], -64 - .65 * tilt, -6 - tilt);
             _levels[b] = level * (.45f + .55f * level);
         }
-        RawBass = MapPower(ReadPower(_bassBand) * _binPowerScale, -64, 0);
+        RawBass = MapPower(ReadPower(_bassBand) * _binPowerScale, -60, 0);
     }
 
     private double ReadPower((int First, int Last, double FirstWeight, double LastWeight) range)

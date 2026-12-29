@@ -4,8 +4,14 @@ using System.Text.Json;
 
 namespace SoundDock.Services;
 
+// These are UI scheduling profiles, never process or system priorities.
+public enum SpectrumPriority { Balanced, High, Maximum }
+
 public sealed class AppSettings
 {
+    public SpectrumPriority VisualizerPriority { get; set; } = SpectrumPriority.Maximum;
+    public ProcessPriorityClass WindowsPriority { get; set; } = ProcessPriorityClass.Normal;
+    public int SpectrumFps { get; set; } = 90;
     public SpectrumStyle Appearance { get; set; } = SpectrumStyle.Presets[0];
     public List<SpectrumStyle> CustomStyles { get; set; } = [];
     public double? WindowLeft { get; set; }
@@ -28,6 +34,29 @@ public static class SettingsService
     private static readonly string SettingsPath = Path.Combine(DirectoryPath, "settings.json");
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
+    private static bool IsSupported(ProcessPriorityClass priority) =>
+        priority is ProcessPriorityClass.Normal or ProcessPriorityClass.AboveNormal or ProcessPriorityClass.High;
+
+    public static bool TrySetPriority(ProcessPriorityClass priority, out ProcessPriorityClass previous)
+    {
+        previous = ProcessPriorityClass.Normal;
+        if (!IsSupported(priority)) return false;
+        try
+        {
+            using var process = Process.GetCurrentProcess();
+            previous = process.PriorityClass;
+            if (previous == priority) return true;
+            process.PriorityClass = priority;
+            process.Refresh();
+            return process.PriorityClass == priority;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException)
+        {
+            Trace.TraceWarning("SoundDock priority: {0}", ex.Message);
+            return false;
+        }
+    }
+
     public static AppSettings Load()
     {
         try
@@ -36,6 +65,9 @@ public static class SettingsService
             var value = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath)) ?? new AppSettings();
             if (!HotkeyParser.TryParse(value.MicHotkey, out _, out _)) value.MicHotkey = "Ctrl+Alt+F11";
             if (!HotkeyParser.TryParse(value.MuteHotkey, out _, out _)) value.MuteHotkey = "Ctrl+Alt+F12";
+            if (!IsSupported(value.WindowsPriority)) value.WindowsPriority = ProcessPriorityClass.Normal;
+            if (!Enum.IsDefined(value.VisualizerPriority)) value.VisualizerPriority = SpectrumPriority.Maximum;
+            if (value.SpectrumFps is not (30 or 60 or 90 or 120 or 144)) value.SpectrumFps = 60;
             if (value.Appearance?.Valid() != true) value.Appearance = SpectrumStyle.Presets[0];
             value.CustomStyles = (value.CustomStyles ?? []).Where(style => style?.Valid() == true).ToList();
             return value;

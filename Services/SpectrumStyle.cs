@@ -4,7 +4,7 @@ using Color = System.Windows.Media.Color;
 namespace SoundDock.Services;
 
 public sealed record SpectrumStyle(string Name, string[] Colors, int Brightness = 100, int Highlight = 55,
-    int Glow = 100, int Radius = 100, int Background = 100, int Height = 100, int EdgeDim = 0, int Saturation = 100)
+    int Glow = 100, int Radius = 100, int Background = 100, int Height = 100, int EdgeDim = 0, int Saturation = 100, int Sensitivity = 100)
 {
     public static readonly SpectrumStyle[] Presets =
     [
@@ -17,7 +17,7 @@ public sealed record SpectrumStyle(string Name, string[] Colors, int Brightness 
     public static bool ValidHex(string? value) => value is { Length: 7 } && value[0] == '#' && value.Skip(1).All(Uri.IsHexDigit);
 
     public bool Valid() => !string.IsNullOrWhiteSpace(Name) && Colors is { Length: 5 } && Colors.All(ValidHex)
-        && Saturation is >= 0 and <= 200 && EdgeDim is >= 0 and <= 100 && Brightness is >= 0 and <= 200 && Highlight is >= 0 and <= 100
+        && Sensitivity is >= 0 and <= 200 && Saturation is >= 0 and <= 200 && EdgeDim is >= 0 and <= 100 && Brightness is >= 0 and <= 200 && Highlight is >= 0 and <= 100
         && Glow is >= 0 and <= 200 && Radius is >= 10 and <= 200
         && Background is >= 0 and <= 200 && Height is >= 10 and <= 200;
 

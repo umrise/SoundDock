@@ -43,78 +43,6 @@
             </Setter>
         </Style>
 
-        <Style x:Key="DarkCombo" TargetType="ComboBox">
-            <Setter Property="Foreground" Value="{StaticResource Text}"/>
-            <Setter Property="FontSize" Value="12"/>
-            <Setter Property="Height" Value="34"/>
-            <Setter Property="ItemTemplate">
-                <Setter.Value>
-                    <DataTemplate>
-                        <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
-                    </DataTemplate>
-                </Setter.Value>
-            </Setter>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="ComboBox">
-                        <Grid>
-                            <ToggleButton x:Name="ToggleButton" Focusable="False" ClickMode="Press"
-                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
-                                <ToggleButton.Template>
-                                    <ControlTemplate TargetType="ToggleButton">
-                                        <Border Background="{StaticResource Surface2}" BorderBrush="#454761" BorderThickness="1" CornerRadius="8" Padding="10,0">
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*"/>
-                                                    <ColumnDefinition Width="Auto"/>
-                                                </Grid.ColumnDefinitions>
-                                                <TextBlock Grid.Column="1" Text="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                                           FontSize="10" Foreground="{StaticResource TextDim}" VerticalAlignment="Center"/>
-                                            </Grid>
-                                        </Border>
-                                    </ControlTemplate>
-                                </ToggleButton.Template>
-                            </ToggleButton>
-                            <TextBlock Text="{TemplateBinding Text}" Foreground="{TemplateBinding Foreground}" TextTrimming="CharacterEllipsis"
-                                              Margin="10,0,26,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
-                            <Popup x:Name="PART_Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}"
-                                   AllowsTransparency="True" Focusable="False" PopupAnimation="Fade" PlacementTarget="{Binding RelativeSource={RelativeSource TemplatedParent}}">
-                                <Border Background="{StaticResource Surface}" CornerRadius="8" Margin="0,4,0,0"
-                                        MinWidth="{Binding PlacementTarget.ActualWidth, ElementName=PART_Popup}"
-                                        MaxHeight="180" BorderBrush="#33FFFFFF" BorderThickness="1">
-                                    <ScrollViewer CanContentScroll="True" VerticalScrollBarVisibility="Auto">
-                                        <ItemsPresenter/>
-                                    </ScrollViewer>
-                                </Border>
-                            </Popup>
-                        </Grid>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="DarkComboItem" TargetType="ComboBoxItem">
-            <Setter Property="Foreground" Value="{StaticResource Text}"/>
-            <Setter Property="FontSize" Value="12"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="ComboBoxItem">
-                        <Border x:Name="Bd" Background="Transparent" CornerRadius="6" Padding="10,6">
-                            <ContentPresenter ContentTemplate="{TemplateBinding ContentTemplate}" Content="{TemplateBinding Content}" />
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="{StaticResource AccentDim}"/>
-                            </Trigger>
-                            <Trigger Property="IsHighlighted" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="{StaticResource Surface2}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
     </Window.Resources>
 
     <Grid>
@@ -176,27 +104,23 @@
                             </Viewbox>
                                 <TextBlock Text="SoundDock" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" Foreground="{StaticResource Text}"/>
                         </StackPanel>
-                        <Border x:Name="BrandLine" Height="2" CornerRadius="1" VerticalAlignment="Bottom" Margin="0,0,0,1"
-                                SnapsToDevicePixels="True" IsHitTestVisible="False">
-                            <Border.Background>
-                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
-                                    <GradientStop Color="#9966F5" Offset="0"/>
-                                    <GradientStop Color="#C08CFF" Offset="1"/>
-                                </LinearGradientBrush>
-                            </Border.Background>
-                        </Border>
                     </Grid>
                     <Button x:Name="AppearanceButton" Style="{StaticResource IconButton}" Width="26" Height="26"
-                            Margin="13,0,0,0" Foreground="#C8B3EB"
-                            AutomationProperties.Name="Оформление визуализатора" ToolTip="Оформление визуализатора"
+                            Margin="9,0,0,0" Padding="0" VerticalAlignment="Center" Foreground="#C8B3EB"
+                            AutomationProperties.Name="Оформление визуализатора" ToolTip="Палитра, свечение, частота кадров и приоритеты SoundDock"
                             Click="Appearance_Click">
-                        <Canvas Width="16" Height="16" IsHitTestVisible="False">
-                            <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                                  StrokeThickness="1.35" StrokeLineJoin="Round"
-                                  Data="M13.82,6.55 15.48,6.68 15.48,9.32 13.82,9.45 13.31,10.20 13.14,11.09 14.23,12.36 12.36,14.23 11.09,13.14 10.20,13.31 9.45,13.82 9.32,15.48 6.68,15.48 6.55,13.82 5.80,13.31 4.91,13.14 3.64,14.23 1.77,12.36 2.86,11.09 2.69,10.20 2.18,9.45 0.52,9.32 0.52,6.68 2.18,6.55 2.69,5.80 2.86,4.91 1.77,3.64 3.64,1.77 4.91,2.86 5.80,2.69 6.55,2.18 6.68,0.52 9.32,0.52 9.45,2.18 10.20,2.69 11.09,2.86 12.36,1.77 14.23,3.64 13.14,4.91 13.31,5.80 Z"/>
-                            <Ellipse Width="5.5" Height="5.5" Canvas.Left="5.25" Canvas.Top="5.25" StrokeThickness="1.4"
-                                     Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
-                        </Canvas>
+                        <Viewbox Width="13" Height="13" VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False">
+                            <Viewbox.RenderTransform>
+                                <TranslateTransform Y="1"/>
+                            </Viewbox.RenderTransform>
+                            <Canvas Width="16" Height="16" IsHitTestVisible="False">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                      StrokeThickness="1.35" StrokeLineJoin="Round"
+                                      Data="M13.82,6.55 15.48,6.68 15.48,9.32 13.82,9.45 13.31,10.20 13.14,11.09 14.23,12.36 12.36,14.23 11.09,13.14 10.20,13.31 9.45,13.82 9.32,15.48 6.68,15.48 6.55,13.82 5.80,13.31 4.91,13.14 3.64,14.23 1.77,12.36 2.86,11.09 2.69,10.20 2.18,9.45 0.52,9.32 0.52,6.68 2.18,6.55 2.69,5.80 2.86,4.91 1.77,3.64 3.64,1.77 4.91,2.86 5.80,2.69 6.55,2.18 6.68,0.52 9.32,0.52 9.45,2.18 10.20,2.69 11.09,2.86 12.36,1.77 14.23,3.64 13.14,4.91 13.31,5.80 Z"/>
+                                <Ellipse Width="5.5" Height="5.5" Canvas.Left="5.25" Canvas.Top="5.25" StrokeThickness="1.4"
+                                         Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                            </Canvas>
+                        </Viewbox>
                     </Button>
                     <Button x:Name="HeaderUpdateLink" Style="{StaticResource IconButton}" FontFamily="Segoe UI"
                             FontSize="10" Foreground="White" Content="Обновление" Padding="5,2"
@@ -245,7 +169,7 @@
                         <controls:SpectrumBar.ContextMenu>
                             <ContextMenu>
                                 <MenuItem Header="Настроить оформление…" Click="Appearance_Click"/>
-                                <MenuItem Header="Копировать диагностику звука" Click="CopySpectrumDiagnostics_Click"/>
+                                <MenuItem Header="Копировать диагностику звука и кадров" Click="CopySpectrumDiagnostics_Click"/>
                             </ContextMenu>
                         </controls:SpectrumBar.ContextMenu>
                     </controls:SpectrumBar>
@@ -270,7 +194,7 @@
                         </Grid.ColumnDefinitions>
                         <TextBlock Grid.Column="0" x:Name="PosText" Text="0:00" Foreground="{StaticResource TextDim}"
                                    FontSize="12" VerticalAlignment="Center"/>
-                        <Slider Grid.Column="1" x:Name="SeekSlider" Style="{StaticResource SlimSlider}" Margin="8,0"
+                        <Slider Grid.Column="1" x:Name="SeekSlider" ToolTip="Перемотать трек к выбранному моменту." Style="{StaticResource SlimSlider}" Margin="8,0"
                                 Minimum="0" Maximum="1" Value="0" IsMoveToPointEnabled="True"
                                 ValueChanged="SeekSlider_ValueChanged" Thumb.DragStarted="SeekSlider_DragStarted" Thumb.DragCompleted="SeekSlider_Dragged"/>
                         <TextBlock Grid.Column="1" x:Name="ElapsedLabel" Text="идёт воспроизведение" Foreground="{StaticResource TextDim}"
@@ -346,7 +270,7 @@
                               Data="M10.8,6.4 L14.6,10.2 M14.6,6.4 L10.8,10.2" Visibility="Collapsed"/>
                     </Canvas>
                 </Button>
-                <Slider Grid.Column="1" x:Name="VolumeSlider" Style="{StaticResource SlimSlider}" Margin="10,0"
+                <Slider Grid.Column="1" x:Name="VolumeSlider" ToolTip="Общая громкость выбранного устройства Windows." Style="{StaticResource SlimSlider}" Margin="10,0"
                         Minimum="0" Maximum="100" Value="50" IsMoveToPointEnabled="True"
                         ValueChanged="VolumeSlider_ValueChanged"/>
                 <TextBlock Grid.Column="2" x:Name="VolText" Text="50%" Foreground="{StaticResource TextDim}"
@@ -380,7 +304,7 @@
                     Background="Transparent" BorderThickness="0,1,0,0" BorderBrush="#37394E" Padding="9,8,9,0">
                 <StackPanel>
                 <TextBlock Style="{StaticResource SectionLabel}" Text="Источник звука" Margin="0,0,0,5"/>
-                <ComboBox x:Name="MediaSessionCombo" Style="{StaticResource DarkCombo}"
+                <ComboBox x:Name="MediaSessionCombo" ToolTip="Выберите приложение, которым будут управлять кнопки плеера." Style="{StaticResource DarkCombo}"
                           ItemContainerStyle="{StaticResource DarkComboItem}"
                           SelectionChanged="MediaSessionCombo_SelectionChanged"/>
                 <Grid Margin="0,9,0,0">
@@ -415,20 +339,20 @@
                 </Grid>
 
                 <TextBlock x:Name="DeviceStatus" Style="{StaticResource StatusText}" Foreground="{StaticResource Danger}" />
-                <TextBlock Style="{StaticResource SectionLabel}" Text="Чувствительность" ToolTip="Чувствительность микрофона" Margin="0,8,0,0"/>
+                <TextBlock Style="{StaticResource SectionLabel}" Text="Чувствительность микрофона" ToolTip="Уровень микрофона в Windows. При 0% звук отключается." Margin="0,8,0,0"/>
                 <Grid Margin="0,4,0,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <Slider Grid.Column="0" x:Name="SensSlider" Style="{StaticResource SlimSlider}"
-                            Minimum="0" Maximum="100" Value="50" IsMoveToPointEnabled="True"
+                    <Slider Grid.Column="0" x:Name="SensSlider" ToolTip="Уровень записи Windows. При 0% SoundDock выключает микрофон. Ручное отключение сохраняется." Style="{StaticResource SlimSlider}"
+                            Minimum="0" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True" Value="50" IsMoveToPointEnabled="True"
                             ValueChanged="SensSlider_ValueChanged"/>
                     <TextBlock Grid.Column="1" x:Name="SensText" Text="50%" Foreground="{StaticResource TextDim}"
                                FontSize="12" Width="38" TextAlignment="Right" VerticalAlignment="Center" Margin="10,0,0,0"/>
                 </Grid>
 
-                <ToggleButton x:Name="HotkeyToggle" Margin="0,7,0,3" Height="26" Cursor="Hand"
+                <ToggleButton x:Name="HotkeyToggle" ToolTip="Развернуть или свернуть список. Назначенные сочетания работают и в свёрнутом виде." Margin="0,7,0,3" Height="26" Cursor="Hand"
                               AutomationProperties.Name="Горячие клавиши" Click="HotkeyToggle_Click">
                     <ToggleButton.Template>
                         <ControlTemplate TargetType="ToggleButton">
@@ -454,11 +378,11 @@
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0" Margin="0,0,4,0">
                         <TextBlock Text="Микрофон" Foreground="{StaticResource TextDim}" FontSize="11"/>
-                        <TextBox x:Name="MicHotkeyBox" Style="{StaticResource HotkeyInput}" Margin="0,3,0,0" />
+                        <TextBox x:Name="MicHotkeyBox" ToolTip="Сочетание для включения и отключения микрофона. Например, Ctrl+Alt+F11. Сохраните галочкой." Style="{StaticResource HotkeyInput}" Margin="0,3,0,0" />
                     </StackPanel>
                     <StackPanel Grid.Column="1" Margin="4,0">
                         <TextBlock Text="Звук" Foreground="{StaticResource TextDim}" FontSize="11"/>
-                        <TextBox x:Name="MuteHotkeyBox" Style="{StaticResource HotkeyInput}" Margin="0,3,0,0"/>
+                        <TextBox x:Name="MuteHotkeyBox" ToolTip="Сочетание для включения и отключения звука. Например, Ctrl+Alt+F12. Сохраните галочкой." Style="{StaticResource HotkeyInput}" Margin="0,3,0,0"/>
                     </StackPanel>
                     <Button Grid.Column="2" Style="{StaticResource IconButton}" Content="&#xE73E;"
                             Margin="4,0,0,0" Width="30" Height="26" VerticalAlignment="Bottom"
@@ -467,9 +391,9 @@
                 <TextBlock x:Name="HotkeyStatus" Style="{StaticResource StatusText}" />
                 <Border Height="1" Background="#393B50" Margin="0,11,0,7"/>
                 <StackPanel Orientation="Horizontal">
-                    <CheckBox x:Name="TopmostCheck" Style="{StaticResource DarkCheck}" Content="Поверх окон"
+                    <CheckBox x:Name="TopmostCheck" ToolTip="Держать SoundDock поверх других окон." Style="{StaticResource DarkCheck}" Content="Поверх окон"
                               Checked="TopmostCheck_Changed" Unchecked="TopmostCheck_Changed"/>
-                    <CheckBox x:Name="AutoStartCheck" Style="{StaticResource DarkCheck}" Content="Автозапуск"
+                    <CheckBox x:Name="AutoStartCheck" ToolTip="Запускать SoundDock при входе в Windows." Style="{StaticResource DarkCheck}" Content="Автозапуск"
                               Margin="16,4,0,4" Checked="AutoStartCheck_Changed" Unchecked="AutoStartCheck_Changed"/>
                 </StackPanel>
             </StackPanel>
